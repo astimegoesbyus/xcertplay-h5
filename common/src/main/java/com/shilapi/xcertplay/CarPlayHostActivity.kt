@@ -1451,6 +1451,7 @@ class CarPlayHostActivity : ComponentActivity() {
         val targetChoice = settingsChoiceRow(
             label = "MFI certificate & signing target",
             options = listOf(
+                MfiTarget.LOCAL to "Local offline",
                 MfiTarget.USB_CH341 to "USB/CH341",
                 MfiTarget.I2C to "I2C",
                 MfiTarget.REMOTE to "Remote",
@@ -1596,6 +1597,7 @@ class CarPlayHostActivity : ComponentActivity() {
     }
 
     private fun mfiTargetLabel(target: MfiTarget): String = when (target) {
+        MfiTarget.LOCAL -> "Local offline"
         MfiTarget.USB_CH341 -> "USB/CH341"
         MfiTarget.I2C -> "I2C"
         MfiTarget.REMOTE -> "Remote"

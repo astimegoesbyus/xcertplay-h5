@@ -1,0 +1,325 @@
+diff --git a/shared/src/main/java/com/shilapi/xcertplay/orchestration/CarPlayRuntimeConfig.kt b/shared/src/main/java/com/shilapi/xcertplay/orchestration/CarPlayRuntimeConfig.kt
+index 6e6a17b..be16dd7 100644
+--- a/shared/src/main/java/com/shilapi/xcertplay/orchestration/CarPlayRuntimeConfig.kt
++++ b/shared/src/main/java/com/shilapi/xcertplay/orchestration/CarPlayRuntimeConfig.kt
+@@ -11,6 +11,7 @@ enum class CarPlayTransport {
+ }
+ 
+ enum class MfiTarget {
++    LOCAL,
+     USB_CH341,
+     I2C,
+     REMOTE,
+diff --git a/shared/src/main/java/com/shilapi/xcertplay/orchestration/CarPlayController.kt b/shared/src/main/java/com/shilapi/xcertplay/orchestration/CarPlayController.kt
+index 798fa57..debd9f1 100644
+--- a/shared/src/main/java/com/shilapi/xcertplay/orchestration/CarPlayController.kt
++++ b/shared/src/main/java/com/shilapi/xcertplay/orchestration/CarPlayController.kt
+@@ -29,6 +29,7 @@ import com.shilapi.xcertplay.airplay.AirPlaySessionListener
+ import com.shilapi.xcertplay.airplay.PairingStore
+ import com.shilapi.xcertplay.iap2.session.Iap2Session
+ import com.shilapi.xcertplay.mfi.Iap2MfiAuthenticationClient
++import com.shilapi.xcertplay.mfi.LocalMfiAuthenticationClient
+ import com.shilapi.xcertplay.mfi.MfiAuthenticationClient
+ import com.shilapi.xcertplay.mfi.RemoteMfiAuthenticationClient
+ import com.shilapi.xcertplay.network.CarPlayBonjour
+@@ -397,7 +398,12 @@ class CarPlayController(
+         availabilityPollGeneration.incrementAndGet()
+         phase = Phase.MFI
+         onStatus(CarPlayStatus.DiscoveringMfi)
++        val offlineDirectory = java.io.File(
++            appContext.noBackupFilesDir,
++            LocalMfiAuthenticationClient.DIRECTORY,
++        )
+         when (config.mfiTarget) {
++            MfiTarget.LOCAL -> openLocalMfi(offlineDirectory)
+             MfiTarget.USB_CH341 -> {
+                 debugLog("mfi discovery backend=CH341 devices=${config.ch341Devices}")
+                 val host = ch341Host ?: Ch341UsbHost(
+@@ -666,6 +672,31 @@ class CarPlayController(
+         return MfiAuthenticationClient(transport, alternative.key)
+     }
+ 
++    private fun openLocalMfi(directory: java.io.File) {
++        debugLog("mfi discovery backend=LocalOffline remoteFallback=disabled")
++        executor.execute {
++            try {
++                val signatures = AtomicInteger(0)
++                val client = LocalMfiAuthenticationClient.load(directory) { size ->
++                    debugLog(
++                        "mfi local signature count=${signatures.incrementAndGet()} " +
++                            "digestBytes=$size",
++                    )
++                }
++                if (closed || phase != Phase.MFI) return@execute
++                mfiSession = MfiSession(client, null)
++                debugLog(
++                    "mfi local offline ready protocolMajor=${client.protocolMajor()} " +
++                        "certificateBytes=${client.readCertificate().size}",
++                )
++                onStatus(CarPlayStatus.MfiReady)
++                startPhone()
++            } catch (error: Throwable) {
++                fail(error)
++            }
++        }
++    }
++
+     private fun waitForMfi() {
+         if (closed || phase != Phase.MFI) return
+         onStatus(CarPlayStatus.WaitingForMfi)
+@@ -673,7 +704,7 @@ class CarPlayController(
+             when (config.mfiTarget) {
+                 MfiTarget.USB_CH341 -> ch341Host?.let(::checkCh341Mfi)
+                 MfiTarget.I2C -> openLinuxMfi()
+-                MfiTarget.REMOTE -> Unit
++                MfiTarget.REMOTE, MfiTarget.LOCAL -> Unit
+             }
+         }
+     }
+diff --git a/common/src/main/java/com/shilapi/xcertplay/CarPlayHostActivity.kt b/common/src/main/java/com/shilapi/xcertplay/CarPlayHostActivity.kt
+index 20258d6..081fbe0 100644
+--- a/common/src/main/java/com/shilapi/xcertplay/CarPlayHostActivity.kt
++++ b/common/src/main/java/com/shilapi/xcertplay/CarPlayHostActivity.kt
+@@ -1451,6 +1451,7 @@ class CarPlayHostActivity : ComponentActivity() {
+         val targetChoice = settingsChoiceRow(
+             label = "MFI certificate & signing target",
+             options = listOf(
++                MfiTarget.LOCAL to "Local offline",
+                 MfiTarget.USB_CH341 to "USB/CH341",
+                 MfiTarget.I2C to "I2C",
+                 MfiTarget.REMOTE to "Remote",
+@@ -1596,6 +1597,7 @@ class CarPlayHostActivity : ComponentActivity() {
+     }
+ 
+     private fun mfiTargetLabel(target: MfiTarget): String = when (target) {
++        MfiTarget.LOCAL -> "Local offline"
+         MfiTarget.USB_CH341 -> "USB/CH341"
+         MfiTarget.I2C -> "I2C"
+         MfiTarget.REMOTE -> "Remote"
+diff --git a/shared/src/main/java/com/shilapi/xcertplay/mfi/LocalMfiAuthenticationClient.kt b/shared/src/main/java/com/shilapi/xcertplay/mfi/LocalMfiAuthenticationClient.kt
+new file mode 100644
+index 0000000..ebb4a08
+--- /dev/null
++++ b/shared/src/main/java/com/shilapi/xcertplay/mfi/LocalMfiAuthenticationClient.kt
+@@ -0,0 +1,105 @@
++package com.shilapi.xcertplay.mfi
++
++import org.bouncycastle.asn1.ASN1Integer
++import org.bouncycastle.asn1.ASN1Sequence
++import java.io.File
++import java.security.KeyFactory
++import java.security.PrivateKey
++import java.security.SecureRandom
++import java.security.Signature
++import java.security.cert.CertificateFactory
++import java.security.interfaces.ECPublicKey
++import java.security.spec.PKCS8EncodedKeySpec
++
++/**
++ * Experimental, local P-256 provider. Identity provisioning is owned by the host application.
++ * A valid signature here proves key consistency, not that an iPhone trusts the identity.
++ */
++class LocalMfiAuthenticationClient private constructor(
++    private val privateKey: PrivateKey,
++    private val certificate: ByteArray,
++    private val onSignature: (Int) -> Unit,
++) : MfiAuthenticator {
++    override fun protocolMajor(): Int = 3
++
++    override fun readCertificate(maximumOutputLength: Int): ByteArray {
++        require(maximumOutputLength > 0 && certificate.size <= maximumOutputLength) {
++            "Local certificate exceeds the requested output limit"
++        }
++        return certificate.copyOf()
++    }
++
++    override fun signChallenge(challenge: ByteArray): ByteArray {
++        require(challenge.size == 32) { "Local MFi v3 expects a 32-byte digest" }
++        // The iAP2/AirPlay caller supplies a digest already. Do not hash it a second time.
++        val signer = Signature.getInstance("NONEwithECDSA")
++        signer.initSign(privateKey)
++        signer.update(challenge)
++        val result = derToRaw(signer.sign())
++        onSignature(challenge.size)
++        return result
++    }
++
++    companion object {
++        /** Presence of this private app directory selects offline-only mode, even if incomplete. */
++        const val DIRECTORY = "offline-mfi"
++        private const val MAX_FILE_BYTES = 16 * 1024
++
++        fun load(directory: File, onSignature: (Int) -> Unit = {}): LocalMfiAuthenticationClient {
++            require(directory.isDirectory) { "Offline MFi directory is missing or invalid" }
++            val encodedKey = readBounded(File(directory, "identity.pk8"))
++            val privateKey = try {
++                KeyFactory.getInstance("EC").generatePrivate(PKCS8EncodedKeySpec(encodedKey))
++            } finally {
++                encodedKey.fill(0)
++            }
++            val certificate = readBounded(File(directory, "certificate.p7b"))
++            val certificates = CertificateFactory.getInstance("X.509")
++                .generateCertificates(certificate.inputStream())
++            require(certificates.size == 1) { "Expected one accessory certificate" }
++            val publicKey = certificates.single().publicKey as? ECPublicKey
++                ?: error("Expected an EC accessory certificate")
++            require(publicKey.params.order.toString(16) ==
++                "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551") {
++                "Expected a P-256 accessory certificate"
++            }
++            val challenge = ByteArray(32).also(SecureRandom()::nextBytes)
++            val signer = Signature.getInstance("NONEwithECDSA")
++            signer.initSign(privateKey)
++            signer.update(challenge)
++            val signature = signer.sign()
++            val verifier = Signature.getInstance("NONEwithECDSA")
++            verifier.initVerify(publicKey)
++            verifier.update(challenge)
++            require(verifier.verify(signature)) { "Local private key does not match certificate" }
++            return LocalMfiAuthenticationClient(privateKey, certificate, onSignature)
++        }
++
++        private fun readBounded(file: File): ByteArray = file.inputStream().use { stream ->
++            val output = java.io.ByteArrayOutputStream()
++            val buffer = ByteArray(1024)
++            while (true) {
++                val count = stream.read(buffer)
++                if (count < 0) break
++                require(output.size() + count <= MAX_FILE_BYTES) { "Local identity file is too large" }
++                output.write(buffer, 0, count)
++            }
++            output.toByteArray().also { require(it.isNotEmpty()) { "Local identity file is empty" } }
++        }
++
++        internal fun derToRaw(der: ByteArray): ByteArray {
++            val sequence = ASN1Sequence.getInstance(der)
++            require(sequence.size() == 2) { "Invalid ECDSA signature" }
++            val result = ByteArray(64)
++            for (index in 0..1) {
++                val value = ASN1Integer.getInstance(sequence.getObjectAt(index)).value
++                require(value.signum() > 0 && value.bitLength() <= 256) { "Invalid ECDSA integer" }
++                val bytes = value.toByteArray()
++                val skip = if (bytes.size == 33 && bytes[0] == 0.toByte()) 1 else 0
++                val length = bytes.size - skip
++                bytes.copyInto(result, index * 32 + 32 - length, skip)
++            }
++            return result
++        }
++    }
++}
+diff --git a/shared/src/test/java/com/shilapi/xcertplay/mfi/LocalMfiAuthenticationClientTest.kt b/shared/src/test/java/com/shilapi/xcertplay/mfi/LocalMfiAuthenticationClientTest.kt
+new file mode 100644
+index 0000000..45f07ef
+--- /dev/null
++++ b/shared/src/test/java/com/shilapi/xcertplay/mfi/LocalMfiAuthenticationClientTest.kt
+@@ -0,0 +1,110 @@
++package com.shilapi.xcertplay.mfi
++
++import java.io.File
++import java.math.BigInteger
++import java.security.KeyPairGenerator
++import java.security.MessageDigest
++import java.security.Signature
++import java.security.cert.CertificateFactory
++import java.security.spec.ECGenParameterSpec
++import java.util.Date
++import org.bouncycastle.asn1.ASN1Encodable
++import org.bouncycastle.asn1.ASN1Integer
++import org.bouncycastle.asn1.DERBitString
++import org.bouncycastle.asn1.x500.X500Name
++import org.bouncycastle.asn1.x509.AlgorithmIdentifier
++import org.bouncycastle.asn1.x509.SubjectPublicKeyInfo
++import org.bouncycastle.asn1.x509.Time
++import org.bouncycastle.asn1.x509.V3TBSCertificateGenerator
++import org.bouncycastle.asn1.x9.X9ObjectIdentifiers
++import org.bouncycastle.asn1.DERSequence
++import org.junit.Assert.*
++import org.junit.Rule
++import org.junit.Test
++import org.junit.rules.TemporaryFolder
++
++class LocalMfiAuthenticationClientTest {
++    @get:Rule val temporary = TemporaryFolder()
++
++    private fun identity(): File = temporary.newFolder().also { directory ->
++        // Fresh self-signed test material for each test. No stored accessory identity.
++        val generator = KeyPairGenerator.getInstance("EC")
++        generator.initialize(ECGenParameterSpec("secp256r1"))
++        val pair = generator.generateKeyPair()
++        val algorithm = AlgorithmIdentifier(X9ObjectIdentifiers.ecdsa_with_SHA256)
++        val name = X500Name("CN=DiPlay synthetic test only")
++        val tbs = V3TBSCertificateGenerator().apply {
++            setSerialNumber(ASN1Integer(BigInteger.ONE))
++            setSignature(algorithm)
++            setIssuer(name)
++            setSubject(name)
++            setStartDate(Time(Date(0)))
++            setEndDate(Time(Date(4102444800000L)))
++            setSubjectPublicKeyInfo(SubjectPublicKeyInfo.getInstance(pair.public.encoded))
++        }.generateTBSCertificate()
++        val signer = Signature.getInstance("SHA256withECDSA")
++        signer.initSign(pair.private)
++        signer.update(tbs.encoded)
++        val certificate = DERSequence(arrayOf<ASN1Encodable>(
++            tbs, algorithm, DERBitString(signer.sign()),
++        )).encoded
++        File(directory, "identity.pk8").writeBytes(pair.private.encoded)
++        File(directory, "certificate.p7b").writeBytes(certificate)
++    }
++
++    @Test fun freshDigestsVerifyWithoutDoubleHashingAndRejectReplay() {
++        val directory = identity()
++        var count = 0
++        val client = LocalMfiAuthenticationClient.load(directory) { count++ }
++        val certificate = CertificateFactory.getInstance("X.509")
++            .generateCertificates(client.readCertificate().inputStream()).single()
++        repeat(8) { index ->
++            val digest = MessageDigest.getInstance("SHA-256").digest("challenge-$index".toByteArray())
++            val signature = client.signChallenge(digest)
++            assertEquals(64, signature.size)
++            val der = DERSequence(arrayOf(
++                ASN1Integer(BigInteger(1, signature.copyOfRange(0, 32))),
++                ASN1Integer(BigInteger(1, signature.copyOfRange(32, 64))),
++            )).encoded
++            val verifier = Signature.getInstance("NONEwithECDSA")
++            verifier.initVerify(certificate.publicKey)
++            verifier.update(digest)
++            assertTrue(verifier.verify(der))
++            digest[0] = (digest[0].toInt() xor 1).toByte()
++            verifier.initVerify(certificate.publicKey)
++            verifier.update(digest)
++            assertFalse(verifier.verify(der))
++        }
++        assertEquals(8, count)
++        assertEquals(3, client.protocolMajor())
++        assertEquals(MfiCertificateType.MFI, client.certificateType)
++    }
++
++    @Test fun rejectsDifferentPrivateKey() {
++        val directory = identity()
++        val generator = KeyPairGenerator.getInstance("EC")
++        generator.initialize(ECGenParameterSpec("secp256r1"))
++        File(directory, "identity.pk8").writeBytes(generator.generateKeyPair().private.encoded)
++        assertThrows(IllegalArgumentException::class.java) { LocalMfiAuthenticationClient.load(directory) }
++    }
++
++    @Test fun rejectsIncompleteIdentityAndWrongChallengeLength() {
++        assertThrows(Exception::class.java) { LocalMfiAuthenticationClient.load(temporary.newFolder()) }
++        val client = LocalMfiAuthenticationClient.load(identity())
++        for (length in listOf(0, 20, 31, 33, 64)) {
++            assertThrows(IllegalArgumentException::class.java) { client.signChallenge(ByteArray(length)) }
++        }
++        assertThrows(IllegalArgumentException::class.java) { client.readCertificate(1) }
++    }
++
++    @Test fun certificateIsReturnedAsIndependentCopyAndSurvivesReload() {
++        val directory = identity()
++        val first = LocalMfiAuthenticationClient.load(directory)
++        val certificate = first.readCertificate()
++        val second = LocalMfiAuthenticationClient.load(directory)
++        assertArrayEquals(certificate, second.readCertificate())
++        certificate.fill(0)
++        assertFalse(first.readCertificate().all { it == 0.toByte() })
++        assertEquals(64, second.signChallenge(ByteArray(32) { it.toByte() }).size)
++    }
++}

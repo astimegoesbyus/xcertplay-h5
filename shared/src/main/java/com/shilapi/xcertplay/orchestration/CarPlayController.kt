@@ -29,6 +29,7 @@ import com.shilapi.xcertplay.airplay.AirPlaySessionListener
 import com.shilapi.xcertplay.airplay.PairingStore
 import com.shilapi.xcertplay.iap2.session.Iap2Session
 import com.shilapi.xcertplay.mfi.Iap2MfiAuthenticationClient
+import com.shilapi.xcertplay.mfi.LocalMfiAuthenticationClient
 import com.shilapi.xcertplay.mfi.MfiAuthenticationClient
 import com.shilapi.xcertplay.mfi.RemoteMfiAuthenticationClient
 import com.shilapi.xcertplay.network.CarPlayBonjour
@@ -397,7 +398,12 @@ class CarPlayController(
         availabilityPollGeneration.incrementAndGet()
         phase = Phase.MFI
         onStatus(CarPlayStatus.DiscoveringMfi)
+        val offlineDirectory = java.io.File(
+            appContext.noBackupFilesDir,
+            LocalMfiAuthenticationClient.DIRECTORY,
+        )
         when (config.mfiTarget) {
+            MfiTarget.LOCAL -> openLocalMfi(offlineDirectory)
             MfiTarget.USB_CH341 -> {
                 debugLog("mfi discovery backend=CH341 devices=${config.ch341Devices}")
                 val host = ch341Host ?: Ch341UsbHost(
@@ -666,6 +672,31 @@ class CarPlayController(
         return MfiAuthenticationClient(transport, alternative.key)
     }
 
+    private fun openLocalMfi(directory: java.io.File) {
+        debugLog("mfi discovery backend=LocalOffline remoteFallback=disabled")
+        executor.execute {
+            try {
+                val signatures = AtomicInteger(0)
+                val client = LocalMfiAuthenticationClient.load(directory) { size ->
+                    debugLog(
+                        "mfi local signature count=${signatures.incrementAndGet()} " +
+                            "digestBytes=$size",
+                    )
+                }
+                if (closed || phase != Phase.MFI) return@execute
+                mfiSession = MfiSession(client, null)
+                debugLog(
+                    "mfi local offline ready protocolMajor=${client.protocolMajor()} " +
+                        "certificateBytes=${client.readCertificate().size}",
+                )
+                onStatus(CarPlayStatus.MfiReady)
+                startPhone()
+            } catch (error: Throwable) {
+                fail(error)
+            }
+        }
+    }
+
     private fun waitForMfi() {
         if (closed || phase != Phase.MFI) return
         onStatus(CarPlayStatus.WaitingForMfi)
@@ -673,7 +704,7 @@ class CarPlayController(
             when (config.mfiTarget) {
                 MfiTarget.USB_CH341 -> ch341Host?.let(::checkCh341Mfi)
                 MfiTarget.I2C -> openLinuxMfi()
-                MfiTarget.REMOTE -> Unit
+                MfiTarget.REMOTE, MfiTarget.LOCAL -> Unit
             }
         }
     }

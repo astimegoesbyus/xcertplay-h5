@@ -11,6 +11,7 @@ enum class CarPlayTransport {
 }
 
 enum class MfiTarget {
+    LOCAL,
     USB_CH341,
     I2C,
     REMOTE,
