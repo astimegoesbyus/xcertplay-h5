@@ -28,3 +28,4 @@ mobile/debug/
 Thumbs.db
 *.log
 /.idea
+local.properties
