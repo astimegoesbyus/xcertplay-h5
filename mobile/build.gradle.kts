@@ -3,6 +3,9 @@ plugins {
     alias(libs.plugins.kotlin.compose)
 }
 
+val localAuthenticationAssets = providers.environmentVariable("DIPLAY_AUTH_ASSETS_DIR")
+    .orNull?.let { file(it).canonicalFile }
+
 android {
     namespace = "com.shilapi.xcertplay"
     compileSdk {
@@ -30,6 +33,10 @@ android {
         }
     }
 
+    localAuthenticationAssets?.let {
+        sourceSets.getByName("main").assets.srcDir(it)
+    }
+
     buildTypes {
         debug {
             if (providers.environmentVariable("ANDROID_KEYSTORE_PATH").isPresent) {
@@ -50,6 +57,31 @@ android {
     buildFeatures {
         compose = true
     }
+}
+
+val verifyStandaloneAuthentication by tasks.registering {
+    doLast {
+        val root = providers.environmentVariable("DIPLAY_AUTH_ASSETS_DIR").orNull
+            ?.let { file(it).canonicalFile }
+            ?: error("DIPLAY_AUTH_ASSETS_DIR must point to the supplied offline-mfi asset directory")
+        val directory = root.resolve("offline-mfi")
+        val identity = directory.resolve("identity.pk8")
+        val certificate = directory.resolve("certificate.p7b")
+        check(identity.isFile && identity.length() > 0) { "Missing ${identity.absolutePath}" }
+        check(certificate.isFile && certificate.length() > 0) { "Missing ${certificate.absolutePath}" }
+        val allowed = setOf("identity.pk8", "certificate.p7b")
+        directory.listFiles()?.filter { it.isFile }?.forEach {
+            check(it.name in allowed) { "Unexpected credential container: ${it.absolutePath}" }
+        }
+    }
+}
+
+tasks.named("assembleRelease") { mustRunAfter(verifyStandaloneAuthentication) }
+
+tasks.register("assembleStandaloneRelease") {
+    group = "build"
+    description = "Build the H5 1.2.4 release APK with explicitly supplied Software-MFi assets."
+    dependsOn(verifyStandaloneAuthentication, "assembleRelease")
 }
 
 dependencies {

@@ -388,6 +388,13 @@ class CarPlayHostActivity : ComponentActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        runCatching { DiPlayBootstrap.ensure(this) }
+            .onFailure {
+                android.util.Log.w(
+                    "xcertplay",
+                    "Local MFi assets unavailable: ${it.message ?: it.javaClass.simpleName}"
+                )
+            }
         super.onCreate(savedInstanceState)
         initializeSessionLog()
         darkMode = isDarkMode(resources.configuration.uiMode)
