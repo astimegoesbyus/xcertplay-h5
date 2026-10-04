@@ -76,7 +76,9 @@ val verifyStandaloneAuthentication by tasks.registering {
     }
 }
 
-tasks.named("assembleRelease") { mustRunAfter(verifyStandaloneAuthentication) }
+tasks.matching { it.name == "assembleRelease" }.configureEach {
+    mustRunAfter(verifyStandaloneAuthentication)
+}
 
 tasks.register("assembleStandaloneRelease") {
     group = "build"
