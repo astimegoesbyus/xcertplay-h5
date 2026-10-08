@@ -1496,6 +1496,12 @@ class CarPlayController(
                     "name=${device.name ?: "unknown"} address=${device.address} " +
                     "uuid=$IAP2_IPHONE_UUID",
             )
+            // SDP 探针：把手机实际暴露的 UUID 打出来，不靠猜
+            device.fetchUuidsWithSdp()
+            debugLog(
+                "wireless SDP uuids address=${device.address} " +
+                    "cached=${device.uuids?.joinToString(prefix = "[", postfix = "]") ?: "null"}",
+            )
             try {
                 val socket = device
                     .createRfcommSocketToServiceRecord(UUID.fromString(IAP2_IPHONE_UUID))
@@ -1517,7 +1523,11 @@ class CarPlayController(
                 closeBluetoothBootstrapTransport()
                 if (isStaleWirelessRun(generation)) throw error
                 lastFailure = error
-                debugLog("wireless RFCOMM attempt failed address=${device.address}", error)
+                debugLog(
+                    "wireless RFCOMM attempt failed address=${device.address} " +
+                        "error=${error.javaClass.simpleName}: ${error.message}",
+                    error,
+                )
             }
         }
         throw IOException(
