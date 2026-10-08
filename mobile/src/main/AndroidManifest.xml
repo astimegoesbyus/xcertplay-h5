@@ -15,6 +15,23 @@
         <meta-data
             android:name="com.google.android.gms.car.application"
             android:resource="@xml/automotive_app_desc" />
+
+        <!-- Hongqi H5 factory desktop integration -->
+        <meta-data
+           android:name="Group"
+           android:value="GROUP_AUTOMAP" />
+
+        <meta-data
+           android:name="Domain"
+           android:value="DOMAIN_AUTOMAP" />
+
+        <meta-data
+           android:name="Ability"
+           android:value="com.shilapi.xcertplay.MainActivity" />
+
+        <meta-data
+           android:name="MoreApp"
+           android:value="true" />
     </application>
 
 </manifest>
