@@ -1,5 +1,6 @@
 package com.shilapi.xcertplay.orchestration
 
+import android.app.PendingIntent
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothA2dp
 import android.bluetooth.BluetoothClass
@@ -7,10 +8,13 @@ import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothHeadset
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
+import android.bluetooth.BluetoothServerSocket
 import android.bluetooth.BluetoothSocket
+import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.ServiceConnection
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
@@ -21,6 +25,7 @@ import android.os.Looper
 import android.util.Log
 import com.shilapi.xcertplay.airplay.AirPlayConfig
 import com.shilapi.xcertplay.airplay.AirPlayContact
+import com.shilapi.xcertplay.airplay.CarPlayMediaEngine
 import com.shilapi.xcertplay.airplay.AirPlayDeviceInfo
 import com.shilapi.xcertplay.airplay.AirPlayIdentity
 import com.shilapi.xcertplay.airplay.AirPlayMediaHandler
@@ -36,11 +41,21 @@ import com.shilapi.xcertplay.network.CarPlayBonjour
 import com.shilapi.xcertplay.network.CarPlayVpnService
 import com.shilapi.xcertplay.network.LocalOnlyHotspotManager
 import com.shilapi.xcertplay.network.ManualHotspotManager
+import com.shilapi.xcertplay.network.RelayControlChannel
+import com.shilapi.xcertplay.network.RelayDiscovery
+import com.shilapi.xcertplay.network.RelayHotspotManager
 import com.shilapi.xcertplay.network.WifiP2pGroupManager
+import com.shilapi.xcertplay.network.WirelessHotspotBackend
 import com.shilapi.xcertplay.network.WirelessHotspotInfo
 import com.shilapi.xcertplay.network.WirelessHotspotManager
 import com.shilapi.xcertplay.transport.BlockingDuplexByteStream
+import com.shilapi.xcertplay.transport.AoaHelper
 import com.shilapi.xcertplay.transport.BluetoothRfcommDuplexStream
+import com.shilapi.xcertplay.transport.UsbBtBridgeStream
+import com.shilapi.xcertplay.transport.UsbMux
+import com.shilapi.xcertplay.transport.TcpRelay
+import com.shilapi.xcertplay.transport.UdpLoopbackForwarder
+import com.shilapi.xcertplay.transport.UdpRelay
 import com.shilapi.xcertplay.transport.Ch341DeviceMatcher
 import com.shilapi.xcertplay.transport.Ch341I2cTransport
 import com.shilapi.xcertplay.transport.Ch341UsbHost
@@ -69,6 +84,8 @@ import com.shilapi.xcertplay.transport.LockdownPairRecord
 import com.shilapi.xcertplay.transport.NcmFunctionDiscovery
 import com.shilapi.xcertplay.transport.NcmUsbBridge
 import java.io.Closeable
+import java.io.File
+import java.io.FileInputStream
 import java.io.IOException
 import java.net.InetAddress
 import java.net.Inet6Address
@@ -189,6 +206,13 @@ class CarPlayController(
     @Volatile private var bonjour: CarPlayBonjour? = null
     @Volatile private var bluetoothSocket: BluetoothSocket? = null
     @Volatile private var bluetoothStream: BluetoothRfcommDuplexStream? = null
+    @Volatile private var usbBtBridgeStream: UsbBtBridgeStream? = null
+    @Volatile private var usbMux: UsbMux? = null
+    @Volatile private var relayChannel: RelayControlChannel? = null
+    private val relayTimingLock = Object()
+    private var relayTimingForwarder: UdpLoopbackForwarder? = null
+    private val nextRelayOutboundStreamId = AtomicInteger(RELAY_OUTBOUND_STREAM_ID_BASE)
+    @Volatile private var relayDiscovery: RelayDiscovery? = null
     @Volatile private var wirelessTunnelChannel: Iap2Session? = null
     @Volatile private var wirelessIdentification: Iap2IdentificationConfig? = null
     @Volatile private var wirelessAirPlayEndpoint: Iap2WirelessCarPlayEndpoint? = null
@@ -760,6 +784,7 @@ class CarPlayController(
     private fun runWireless(generation: Int) {
         try {
             debugLog("wireless bring-up generation=$generation starting")
+            debugLogNetworkTopology()
             closeWirelessStack()
             if (
                 closed ||
@@ -797,6 +822,20 @@ class CarPlayController(
                     "band=${hotspotInfo.bandLabel} channel=${hotspotInfo.channel} " +
                     "frequency=${hotspotInfo.frequencyMHz?.toString() ?: "unknown"}MHz",
             )
+            hotspotInfo.interfaceName?.let { ifaceName ->
+                val allAddresses = try {
+                    java.net.NetworkInterface.getByName(ifaceName)
+                        ?.interfaceAddresses
+                        ?.joinToString(", ") { ia ->
+                            (ia.address?.hostAddress ?: "?")
+                                .substringBefore('%') + "/" + ia.networkPrefixLength
+                        }
+                } catch (_: Exception) {
+                    null
+                }
+                debugLog("wireless hotspot interface $ifaceName addresses=[$allAddresses]")
+            }
+            debugLogNetworkTopology()
             onStatus(
                 CarPlayStatus.HotspotReady(
                     ssid = hotspotInfo.ssid,
@@ -818,18 +857,37 @@ class CarPlayController(
                 "wireless Bluetooth PHONE_SMART candidates=${devices.size} " +
                     "localBt=$hostBluetoothMac",
             )
+            // Branch B: in relay mode the iPhone's Bluetooth peer is the Redmi,
+            // so identification must carry the Redmi's real BT address when the
+            // bridge reported one; otherwise keep the head unit's own value.
+            val relayBtMac = (hotspot as? RelayHotspotManager)?.reportedBtMac
+            val effectiveBluetoothMac = relayBtMac ?: hostBluetoothMac
+            if (hotspotInfo.backend == WirelessHotspotBackend.RELAY_AP) {
+                debugLog(
+                    "wireless relay BT identity mac=$effectiveBluetoothMac " +
+                        "(bridge-reported=${relayBtMac ?: "none, using head-unit value"})",
+                )
+            }
             val wirelessAirPlayConfig = airPlayConfig.copy(
                 deviceId = deviceIdentifier,
-                btMac = hostBluetoothMac,
+                btMac = effectiveBluetoothMac,
                 wirelessAudio = true,
             )
 
             onStatus(CarPlayStatus.AttachingNetwork)
             val service = awaitVpnService()
                 ?: throw IOException("Could not bind the CarPlay AirPlay service")
+            // Branch B: in relay mode the iPhone is told the Redmi's AP
+            // address, but locally the AirPlay listeners bind loopback; the
+            // Redmi relays the streams over the USB tunnel.
+            val bindAddress = if (hotspotInfo.backend == WirelessHotspotBackend.RELAY_AP) {
+                InetAddress.getByName("127.0.0.1")
+            } else {
+                hostAddress
+            }
             when (
                 val result = service.attachWireless(
-                    bindAddress = hostAddress,
+                    bindAddress = bindAddress,
                     config = wirelessAirPlayConfig,
                     identity = identity,
                     pairings = pairings,
@@ -845,36 +903,69 @@ class CarPlayController(
                     throw IOException(result.message)
             }
             debugLog(
-                "wireless AirPlay listener attached bind=$hostAddressText " +
-                    "port=${airPlayConfig.port}",
+                "wireless AirPlay listener attached bind=${bindAddress.hostAddress} " +
+                    "advertised=$hostAddressText port=${airPlayConfig.port}",
             )
             if (isStaleWirelessRun(generation)) {
                 closeWirelessStack()
                 return
             }
 
-            val bonjourClient = CarPlayBonjour(
-                context = appContext,
-                config = wirelessAirPlayConfig,
-                identity = identity,
-                advertisedHost = hostAddress.hostAddress,
-                onEvent = { event -> debugLog("wireless bonjour: $event") },
-            )
-            bonjour = bonjourClient
-            bonjourClient.start()
-            debugLog("wireless Bonjour services started")
+            if (hotspotInfo.backend == WirelessHotspotBackend.RELAY_AP) {
+                // Branch B: no usable Wi-Fi interface here — the Redmi does
+                // the Bonjour work on the AP network under our direction.
+                val channel = relayChannel
+                    ?: throw IOException("Relay control channel is not open")
+                val discovery = RelayDiscovery(
+                    control = channel,
+                    config = wirelessAirPlayConfig,
+                    identity = identity,
+                    onLog = ::debugLog,
+                )
+                relayDiscovery = discovery
+                discovery.start()
+                debugLog("wireless relay discovery started (Bonjour on Redmi)")
+            } else {
+                val bonjourClient = CarPlayBonjour(
+                    context = appContext,
+                    config = wirelessAirPlayConfig,
+                    identity = identity,
+                    advertisedHost = hostAddress.hostAddress,
+                    onEvent = { event -> debugLog("wireless bonjour: $event") },
+                    onLog = { message -> debugLog(message) },
+                )
+                bonjour = bonjourClient
+                bonjourClient.start()
+                debugLog("wireless Bonjour services started")
+            }
             if (isStaleWirelessRun(generation)) {
                 closeWirelessStack()
                 return
             }
 
-            val channel = connectWirelessBluetoothDevices(devices, generation)
+            // 2026-10-08: USB BT 桥接模式。自动检测：如果有 AOA 配件（旧手机）
+            // 连着，就走 USB 桥接；否则走蓝牙。不用 setprop（车机没 ADB）。
+            // 2026-10-09: 补 AOA 发起端 —— 手机刚插上是普通设备，必须车机先发
+            // ACCESSORY 握手它才重枚举为配件，见 prepareUsbBridgeAccessory。
+            val usbManagerForBridge =
+                appContext.getSystemService(Context.USB_SERVICE) as UsbManager
+            val hasUsbAccessory = try {
+                prepareUsbBridgeAccessory(usbManagerForBridge, generation)
+            } catch (_: Exception) {
+                false
+            }
+            val channel = if (hasUsbAccessory) {
+                debugLog("wireless: USB accessory found, using USB BT bridge mode")
+                acceptUsbBtBridgeConnection(generation)
+            } else {
+                acceptWirelessBluetoothConnection(adapter, generation)
+            }
             if (isStaleWirelessRun(generation)) {
                 closeWirelessStack()
                 return
             }
             val identification = config.identification.copy(
-                wireless = Iap2WirelessIdentification(hostBluetoothMac, hotspotInfo.ssid),
+                wireless = Iap2WirelessIdentification(effectiveBluetoothMac, hotspotInfo.ssid),
             )
             val endpoint = Iap2WirelessCarPlayEndpoint(
                 ssid = hotspotInfo.ssid,
@@ -1050,7 +1141,7 @@ class CarPlayController(
                     return@Thread
                 }
                 debugLog("wireless handoff ready; closing Bluetooth bootstrap transport")
-                closeBluetoothBootstrapTransport()
+                closeBluetoothBootstrapTransport(releaseBridgeLink = false)
                 onStatus(CarPlayStatus.WirelessActive)
             },
             "xcertplay-wireless-handoff",
@@ -1096,7 +1187,7 @@ class CarPlayController(
         )
     }
 
-    private fun closeBluetoothBootstrapTransport() {
+    private fun closeBluetoothBootstrapTransport(releaseBridgeLink: Boolean = true) {
         val activeCsm = csm
         csm = null
         if (activeCsm != null) closeBestEffort("wireless CSM") { activeCsm.close() }
@@ -1104,6 +1195,19 @@ class CarPlayController(
         val activeStream = bluetoothStream
         bluetoothStream = null
         if (activeStream != null) closeBestEffort("wireless RFCOMM stream") { activeStream.close() }
+
+        // At handoff completion the USB mux and its raw AOA pipe must stay up:
+        // every relay stream (AirPlay control/event/screen, iAP tunnel) rides
+        // on them. Only a real teardown releases the bridge link.
+        if (releaseBridgeLink) {
+            val activeMux = usbMux
+            usbMux = null
+            if (activeMux != null) closeBestEffort("USB mux") { activeMux.close() }
+
+            val activeUsbBridge = usbBtBridgeStream
+            usbBtBridgeStream = null
+            if (activeUsbBridge != null) closeBestEffort("USB BT bridge stream") { activeUsbBridge.close() }
+        }
 
         val activeSocket = bluetoothSocket
         bluetoothSocket = null
@@ -1424,6 +1528,11 @@ class CarPlayController(
                 channel = config.manualHotspotChannel,
                 security = config.manualHotspotSecurity,
             )
+            WirelessHotspotMode.RELAY_AP -> {
+                val relayControl = prepareRelayControl(generation)
+                installRelayMediaHooks(relayControl)
+                RelayHotspotManager(relayControl)
+            }
         }
         hotspot = manager
         val timeoutMillis = if (hotspotMode == WirelessHotspotMode.WIFI_P2P) {
@@ -1481,101 +1590,457 @@ class CarPlayController(
         )
     }
 
-    private fun connectWirelessBluetoothDevices(
-        devices: List<BluetoothDevice>,
+    private fun acceptWirelessBluetoothConnection(
+        adapter: BluetoothAdapter,
         generation: Int,
     ): Iap2Session {
-        var lastFailure: Exception? = null
-        for ((index, device) in devices.withIndex()) {
+        // 2026-10-08: 方向修正。iPhone 不在 SDP 里暴露 …cacafe（3 台手机 × 3 个 iOS 版本
+        // × idle/转圈态全部验证），车机主动连手机这条路已死。真车（Audi MHI2 固件逆向）与
+        // Carlinkit 抓包证实：无线 CarPlay 是手机连车机，车机监听配件侧 UUID …cacaff 等 accept。
+        onStatus(CarPlayStatus.ConnectingBluetooth)
+        if (adapter.isDiscovering) {
+            debugLog(
+                "wireless RFCOMM cancelling Bluetooth discovery before listen"
+            )
+            runCatching { adapter.cancelDiscovery() }
+        }
+        val serverSocket = listenForIap2Connection(adapter)
+        debugLog(
+            "wireless RFCOMM listening for iPhone iAP2 accessoryUuid=$IAP2_ACCESSORY_UUID " +
+                "timeout=${RFCOMM_ACCEPT_TIMEOUT_MILLIS}ms",
+        )
+        try {
+            val socket = acceptBluetoothSocket(serverSocket, generation)
+                .also { bluetoothSocket = it }
+            debugLog(
+                "wireless RFCOMM accepted remote=${socket.remoteDevice.address} " +
+                    "name=${socket.remoteDevice.name ?: "unknown"}",
+            )
             if (isStaleWirelessRun(generation)) {
                 throw IOException("Wireless Bluetooth connection was cancelled")
             }
-            onStatus(CarPlayStatus.ConnectingBluetooth)
-            debugLog(
-                "wireless RFCOMM attempt=${index + 1}/${devices.size} " +
-                    "name=${device.name ?: "unknown"} address=${device.address} " +
-                    "uuid=$IAP2_IPHONE_UUID",
-            )
-            // SDP 探针：把手机实际暴露的 UUID 打出来，不靠猜
-            device.fetchUuidsWithSdp()
-            debugLog(
-                "wireless SDP uuids address=${device.address} " +
-                    "cached=${device.uuids?.joinToString(prefix = "[", postfix = "]") ?: "null"}",
-            )
-            try {
-                val socket = device
-                    .createRfcommSocketToServiceRecord(UUID.fromString(IAP2_IPHONE_UUID))
-                    .also { bluetoothSocket = it }
-                connectBluetoothSocket(socket, device.address)
-                if (isStaleWirelessRun(generation)) {
-                    throw IOException("Wireless Bluetooth connection was cancelled")
-                }
-                debugLog("wireless RFCOMM connected address=${device.address}")
-                val stream = BluetoothRfcommDuplexStream(socket).also { bluetoothStream = it }
-                val channel = Iap2Session.openWireless(
-                    stream,
-                    traceContext = "wireless-rfcomm",
-                    onTrace = ::debugLog,
-                ).also { csm = it }
-                debugLog("wireless iAP2 CSM channel opened address=${device.address}")
-                return channel
-            } catch (error: Exception) {
-                closeBluetoothBootstrapTransport()
-                if (isStaleWirelessRun(generation)) throw error
-                lastFailure = error
-                debugLog(
-                    "wireless RFCOMM attempt failed address=${device.address} " +
-                        "error=${error.javaClass.simpleName}: ${error.message}",
-                    error,
-                )
+            val stream = BluetoothRfcommDuplexStream(socket).also { bluetoothStream = it }
+            return Iap2Session.openWireless(
+                stream,
+                traceContext = "wireless-rfcomm",
+                onTrace = ::debugLog,
+            ).also { csm = it }.also {
+                debugLog("wireless iAP2 CSM channel opened remote=${socket.remoteDevice.address}")
             }
+        } catch (error: Exception) {
+            closeBluetoothBootstrapTransport()
+            throw error
+        } finally {
+            runCatching { serverSocket.close() }
         }
-        throw IOException(
-            "Could not open iAP2 over Bluetooth with any of ${devices.size} bonded PHONE_SMART devices",
-            lastFailure,
+    }
+
+    /**
+     * Waits for the AOA accessory endpoints, requesting USB permission when
+     * needed. Shared by the USB-bridge accept path and relay bring-up.
+     */
+    private fun openAoaEndpoints(
+        generation: Int,
+        usbManager: UsbManager,
+    ): AoaHelper.AoaEndpoints {
+        debugLog("USB BT bridge: waiting for AOA accessory device...")
+        val deadline = System.currentTimeMillis() + 30_000
+        var endpoints: AoaHelper.AoaEndpoints? = null
+        val permissionRequested = mutableSetOf<String>()
+        while (System.currentTimeMillis() < deadline) {
+            if (isStaleWirelessRun(generation)) {
+                throw IOException("Wireless USB bridge connection was cancelled")
+            }
+            val devices = AoaHelper.findAccessoryDevices(usbManager)
+            if (devices.isNotEmpty()) {
+                val device = devices.first()
+                if (!usbManager.hasPermission(device)) {
+                    if (permissionRequested.add(device.deviceName)) {
+                        debugLog("USB BT bridge: requesting USB permission for AOA accessory")
+                        requestUsbBridgePermission(usbManager, device)
+                    }
+                } else {
+                    endpoints = AoaHelper.openAccessoryEndpoints(usbManager, device)
+                    if (endpoints != null) break
+                }
+            }
+            Thread.sleep(500)
+        }
+        return endpoints ?: throw IOException(
+            "USB BT bridge: no AOA accessory device found. " +
+                "Connect the helper phone via USB and ensure AOA mode."
         )
     }
 
-    private fun connectBluetoothSocket(socket: BluetoothSocket, address: String) {
-        val result = AtomicReference<Throwable?>()
-        val connected = CountDownLatch(1)
+    /**
+     * Branch B: open the USB tunnel to the Redmi front-end ahead of the
+     * hotspot phase and stash it. [RelayHotspotManager] then waits on the
+     * control channel for the AP report, and [acceptUsbBtBridgeConnection]
+     * reuses stream 0 for iAP2. Relay streams arriving over the mux are
+     * spliced to the matching loopback AirPlay listeners by [TcpRelay].
+     */
+    private fun prepareRelayControl(generation: Int): RelayControlChannel {
+        relayChannel?.let { return it }
+        val usbManager = appContext.getSystemService(Context.USB_SERVICE) as UsbManager
+        if (!prepareUsbBridgeAccessory(usbManager, generation)) {
+            throw IOException(
+                "Relay mode needs the bridge phone on USB (no AOA accessory found)",
+            )
+        }
+        val ep = openAoaEndpoints(generation, usbManager)
+        try {
+            val raw = UsbBtBridgeStream(ep.connection, ep.bulkIn, ep.bulkOut)
+            usbBtBridgeStream = raw
+            val mux = UsbMux(
+                raw,
+                onOpenRequest = { streamId, protocol, port ->
+                    val activeMux = usbMux
+                    if (activeMux == null) {
+                        debugLog("usb mux OPEN ignored (no mux) stream=$streamId port=$port")
+                    } else if (protocol == UsbMux.PROTOCOL_UDP) {
+                        UdpRelay.splice(activeMux.stream(streamId), port, ::debugLog)
+                    } else if (protocol == UsbMux.PROTOCOL_TCP) {
+                        TcpRelay.splice(activeMux.stream(streamId), port, ::debugLog)
+                    } else if (protocol == UsbMux.PROTOCOL_LOG) {
+                        serveHeadUnitLogPull(activeMux, streamId)
+                    } else {
+                        debugLog(
+                            "usb mux OPEN ignored stream=$streamId " +
+                                "protocol=$protocol port=$port",
+                        )
+                    }
+                },
+                onLog = ::debugLog,
+            )
+            usbMux = mux
+            val channel = RelayControlChannel(mux, ::debugLog)
+            relayChannel = channel
+            debugLog("USB relay: mux up, front-end control channel open")
+            return channel
+        } catch (error: Exception) {
+            runCatching { ep.close() }
+            usbMux = null
+            usbBtBridgeStream = null
+            throw error
+        }
+    }
+
+    /**
+     * Branch-B log pull (2026-10-13): the Redmi bridge opens a mux stream
+     * with [UsbMux.PROTOCOL_LOG]; push the session log file back on it in
+     * 64 KiB chunks, then close (CLOSE = EOF for the bridge). Runs off the
+     * mux reader thread so relay traffic is never blocked.
+     */
+    private fun serveHeadUnitLogPull(mux: UsbMux, streamId: Int) {
+        Thread({
+            val stream = mux.stream(streamId)
+            try {
+                val base = appContext.getExternalFilesDir(null)
+                val logFile = if (base != null) File(base, "logs/xcertplay.log") else null
+                if (logFile == null || !logFile.isFile) {
+                    debugLog("usb mux log pull: no log file, closing stream=$streamId")
+                    return@Thread
+                }
+                debugLog("usb mux log pull: pushing ${logFile.length()} bytes stream=$streamId")
+                FileInputStream(logFile).use { input ->
+                    val chunk = ByteArray(65_536)
+                    while (true) {
+                        val n = input.read(chunk)
+                        if (n < 0) break
+                        if (n == 0) continue
+                        stream.send(if (n == chunk.size) chunk else chunk.copyOf(n))
+                    }
+                }
+                debugLog("usb mux log pull: done stream=$streamId")
+            } catch (error: Exception) {
+                debugLog("usb mux log pull failed stream=$streamId: ${error.message}")
+            } finally {
+                runCatching { stream.close() }
+            }
+        }, "hu-log-push-$streamId").apply { isDaemon = true; start() }
+    }
+
+    /**
+     * Branch B step 4: report every ephemeral listener the AirPlay stack binds
+     * so the Redmi front-end mirrors it on the AP address, and stand in for the
+     * phone's NTP timing peer on loopback (the session dials it there).
+     */
+    private fun installRelayMediaHooks(channel: RelayControlChannel) {
+        val engine = media as? CarPlayMediaEngine ?: return
+        engine.relayEphemeralHook = { udp, port ->
+            debugLog("relay register ${if (udp) "udp" else "tcp"}/$port on Redmi")
+            channel.relayPort(udp, port)
+        }
+        engine.relayTimingPeerHook = { peerPort -> startRelayTimingForwarder(peerPort) }
+        debugLog("relay media hooks installed")
+    }
+
+    private fun startRelayTimingForwarder(peerPort: Int) {
+        val activeMux = usbMux ?: return
+        synchronized(relayTimingLock) {
+            val existing = relayTimingForwarder
+            if (existing != null && existing.port == peerPort) return
+            if (existing != null) {
+                closeBestEffort("previous relay timing forwarder") { existing.close() }
+                relayTimingForwarder = null
+            }
+            relayTimingForwarder = try {
+                UdpLoopbackForwarder(
+                    activeMux.openStream(
+                        nextRelayOutboundStreamId.getAndIncrement(),
+                        UsbMux.PROTOCOL_UDP,
+                        peerPort,
+                    ),
+                    peerPort,
+                    ::debugLog,
+                ).also { it.start() }
+            } catch (error: Exception) {
+                debugLog("relay timing forwarder failed port=$peerPort: ${error.message}")
+                null
+            }
+        }
+    }
+
+    /**
+     * 2026-10-08: USB BT 桥接模式。H5 的蓝牙栈建不了 RFCOMM 服务端 socket，
+     * 用旧手机当蓝牙代理：手机建服务端等 iPhone，iAP2 字节经 USB AOA 透传到车机。
+     * 车机这边把 USB 当成"虚拟蓝牙 socket"，xcertplay 上层无感。
+     */
+    private fun acceptUsbBtBridgeConnection(
+        generation: Int,
+    ): Iap2Session {
+        onStatus(CarPlayStatus.ConnectingBluetooth)
+        val usbManager = appContext.getSystemService(Context.USB_SERVICE) as UsbManager
+        // Branch B relay mode opened the mux during hotspot bring-up; stream 0
+        // is the iAP2 channel, no second pipe is opened here.
+        usbMux?.let { mux ->
+            debugLog("USB BT bridge: reusing relay mux for iAP2 stream 0")
+            return Iap2Session.openWireless(
+                mux.stream(UsbMux.STREAM_IAP2),
+                traceContext = "usb-bt-bridge",
+                onTrace = ::debugLog,
+            ).also { csm = it }.also {
+                debugLog("USB BT bridge: wireless iAP2 CSM channel opened")
+            }
+        }
+        val ep = openAoaEndpoints(generation, usbManager)
+        debugLog("USB BT bridge: AOA accessory connected, opening iAP2 stream")
+
+        try {
+            val stream = UsbBtBridgeStream(ep.connection, ep.bulkIn, ep.bulkOut)
+            usbBtBridgeStream = stream
+            // Branch B step 2: multiplexed tunnel over the AOA pipe. iAP2 rides
+            // stream 0 byte-transparently; relay/control streams arrive in
+            // later steps. The bridge app must run the matching mux build.
+            val mux = UsbMux(stream, onLog = ::debugLog)
+            usbMux = mux
+            val iapStream = mux.stream(UsbMux.STREAM_IAP2)
+            debugLog("USB BT bridge: mux up, iAP2 on stream ${UsbMux.STREAM_IAP2}")
+            return Iap2Session.openWireless(
+                iapStream,
+                traceContext = "usb-bt-bridge",
+                onTrace = ::debugLog,
+            ).also { csm = it }.also {
+                debugLog("USB BT bridge: wireless iAP2 CSM channel opened")
+            }
+        } catch (error: Exception) {
+            runCatching { ep.close() }
+            usbMux = null
+            usbBtBridgeStream = null
+            throw error
+        }
+    }
+
+    /**
+     * 2026-10-09: AOA 发起端补全。旧手机刚插上时是普通 USB 设备（小米 VID 0x2717），
+     * 不会自己变成 AOA 配件 —— 必须由车机先发 ACCESSORY 握手，它才重枚举为
+     * 18D1:2D00/2D01。此前 [AoaHelper.startAccessoryMode] 写了却没人调用，
+     * findAccessoryDevices 永远为空，自动检测必然误落蓝牙、撞 ROM 的 Error -1。
+     * 这里在无线启动时分流：已是配件 → 直接用；检测到桥接手机 → 申请 USB 权限
+     * 后发握手并等重枚举（上限 [USB_BRIDGE_INIT_TIMEOUT_MILLIS]）；什么都没插
+     * → 立即返回 false，走原蓝牙路径，不额外等待。
+     */
+    private fun prepareUsbBridgeAccessory(usbManager: UsbManager, generation: Int): Boolean {
+        if (AoaHelper.findAccessoryDevices(usbManager).isNotEmpty()) return true
+        val hasPhone = usbManager.deviceList.values.any { it.vendorId == USB_BRIDGE_PHONE_VID }
+        if (!hasPhone) return false
+        debugLog(
+            "USB BT bridge: bridge phone (vid=0x" +
+                "${USB_BRIDGE_PHONE_VID.toString(16)}) detected, initiating AOA...",
+        )
+        // 2026-10-09: log the permission verdict explicitly. On this ROM the
+        // runtime permission dialog never appears, so the only signals are
+        // (a) the broadcast result below and (b) hasPermission() flipping via
+        // the USB_DEVICE_ATTACHED auto-grant. Log both, plus a waiting hint.
+        val permissionReceiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                val device: UsbDevice? =
+                    intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
+                val granted =
+                    intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
+                debugLog(
+                    "USB BT bridge: USB permission result granted=$granted " +
+                        "device=${device?.deviceName}",
+                )
+            }
+        }
+        try {
+            appContext.registerReceiver(
+                permissionReceiver,
+                IntentFilter("${appContext.packageName}.USB_BRIDGE_PERMISSION"),
+            )
+        } catch (_: Exception) {
+        }
+        try {
+            val initiated = mutableSetOf<String>()
+            val permissionRequested = mutableSetOf<String>()
+            val deadline = System.currentTimeMillis() + USB_BRIDGE_INIT_TIMEOUT_MILLIS
+            var lastWaitLogMillis = 0L
+            while (System.currentTimeMillis() < deadline) {
+                if (isStaleWirelessRun(generation)) return false
+                if (AoaHelper.findAccessoryDevices(usbManager).isNotEmpty()) {
+                    debugLog("USB BT bridge: AOA accessory appeared after initiation")
+                    return true
+                }
+                val phones = usbManager.deviceList.values.filter {
+                    it.vendorId == USB_BRIDGE_PHONE_VID
+                }
+                var waitingForPermission = false
+                for (device in phones) {
+                    val key = device.deviceName
+                    if (usbManager.hasPermission(device)) {
+                        if (initiated.add(key)) {
+                            debugLog("USB BT bridge: sending AOA handshake to $key")
+                            AoaHelper.startAccessoryMode(usbManager, device)
+                        }
+                    } else {
+                        waitingForPermission = true
+                        if (permissionRequested.add(key)) {
+                            debugLog(
+                                "USB BT bridge: requesting USB permission for bridge phone $key",
+                            )
+                            requestUsbBridgePermission(usbManager, device)
+                        }
+                    }
+                }
+                val now = System.currentTimeMillis()
+                if (waitingForPermission && now - lastWaitLogMillis >= 5_000) {
+                    lastWaitLogMillis = now
+                    debugLog(
+                        "USB BT bridge: waiting for USB permission " +
+                            "(${(deadline - now) / 1000}s left; if a dialog appears, tap 允许)",
+                    )
+                }
+                Thread.sleep(500)
+            }
+            val appeared = AoaHelper.findAccessoryDevices(usbManager).isNotEmpty()
+            if (!appeared) {
+                debugLog("USB BT bridge: AOA initiation timed out, falling back to Bluetooth")
+            }
+            return appeared
+        } finally {
+            try {
+                appContext.unregisterReceiver(permissionReceiver)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun requestUsbBridgePermission(usbManager: UsbManager, device: UsbDevice) {
+        val action = "${appContext.packageName}.USB_BRIDGE_PERMISSION"
+        val intent = Intent(action).setPackage(appContext.packageName)
+        val pendingIntent = PendingIntent.getBroadcast(
+            appContext,
+            0,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        usbManager.requestPermission(device, pendingIntent)
+    }
+
+    /**
+     * 2026-10-08: H5 的蓝牙栈是定制过的，secure 版 listen 直接抛 java.lang.Error(-1)，
+     * 所以先试 secure，不行就 fallback 到 insecure。iAP2 的 MFi 认证在协议层完成，
+     * 蓝牙层是否加密不影响，真机配件一般也用 insecure。
+     * 注意这里 catch Throwable：坏掉的栈抛的是 Error 不是 Exception。
+     */
+    private fun listenForIap2Connection(adapter: BluetoothAdapter): BluetoothServerSocket {
+        val uuid = UUID.fromString(IAP2_ACCESSORY_UUID)
+        return try {
+            adapter.listenUsingRfcommWithServiceRecord("iAP2", uuid).also {
+                debugLog("wireless RFCOMM secure listen registered uuid=$IAP2_ACCESSORY_UUID")
+            }
+        } catch (error: Throwable) {
+            debugLog(
+                "wireless RFCOMM secure listen failed " +
+                    "(${error.javaClass.simpleName}: ${error.message}), trying insecure",
+            )
+            // 堆栈只进 logcat（车机拿不到），拼进 message 才能在屏幕上看到死在哪
+            debugLog("wireless RFCOMM secure stacktrace:\n" + stackTraceHead(error, 10))
+            try {
+                adapter.listenUsingInsecureRfcommWithServiceRecord("iAP2", uuid).also {
+                    debugLog("wireless RFCOMM insecure listen registered uuid=$IAP2_ACCESSORY_UUID")
+                }
+            } catch (insecureError: Throwable) {
+                debugLog(
+                    "wireless RFCOMM insecure listen failed " +
+                        "(${insecureError.javaClass.simpleName}: ${insecureError.message})",
+                )
+                debugLog("wireless RFCOMM insecure stacktrace:\n" + stackTraceHead(insecureError, 10))
+                throw insecureError
+            }
+        }
+    }
+
+    private fun stackTraceHead(error: Throwable, lines: Int): String =
+        error.stackTraceToString().lineSequence().take(lines).joinToString("\n")
+
+    private fun acceptBluetoothSocket(
+        serverSocket: BluetoothServerSocket,
+        generation: Int,
+    ): BluetoothSocket {
+        val result = AtomicReference<BluetoothSocket?>()
+        val failure = AtomicReference<Throwable?>()
+        val accepted = CountDownLatch(1)
         Thread(
             {
                 try {
-                    socket.connect()
+                    result.set(serverSocket.accept())
                 } catch (error: Throwable) {
-                    result.set(error)
+                    failure.set(error)
                 } finally {
-                    connected.countDown()
+                    accepted.countDown()
                 }
             },
-            "wireless-rfcomm-connect",
+            "wireless-rfcomm-accept",
         ).apply {
             isDaemon = true
             start()
         }
         val completed = try {
-            connected.await(RFCOMM_CONNECT_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS)
+            accepted.await(RFCOMM_ACCEPT_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS)
         } catch (error: InterruptedException) {
             Thread.currentThread().interrupt()
-            runCatching { socket.close() }
-            throw IOException("Interrupted while connecting RFCOMM to $address", error)
+            runCatching { serverSocket.close() }
+            throw IOException("Interrupted while listening for iPhone RFCOMM", error)
+        }
+        if (isStaleWirelessRun(generation)) {
+            runCatching { serverSocket.close() }
+            throw IOException("Wireless Bluetooth listen was cancelled")
         }
         if (!completed) {
             debugLog(
-                "wireless RFCOMM connect timed out after " +
-                    "${RFCOMM_CONNECT_TIMEOUT_MILLIS}ms address=$address",
+                "wireless RFCOMM accept timed out after " +
+                    "${RFCOMM_ACCEPT_TIMEOUT_MILLIS}ms",
             )
-            runCatching { socket.close() }
+            runCatching { serverSocket.close() }
             throw IOException(
-                "Timed out after ${RFCOMM_CONNECT_TIMEOUT_MILLIS}ms connecting RFCOMM to $address",
+                "Timed out after ${RFCOMM_ACCEPT_TIMEOUT_MILLIS}ms " +
+                    "waiting for iPhone RFCOMM connection",
             )
         }
-        when (val failure = result.get()) {
-            null -> Unit
-            is IOException -> throw failure
-            else -> throw IOException("Could not connect RFCOMM to $address", failure)
-        }
+        failure.get()?.let { throw IOException("RFCOMM accept failed", it) }
+        return result.get() ?: throw IOException("RFCOMM accept returned no socket")
     }
 
     private fun closeWirelessStack(service: CarPlayVpnService? = vpnService) {
@@ -1589,6 +2054,24 @@ class CarPlayController(
         val activeBonjour = bonjour
         bonjour = null
         if (activeBonjour != null) closeBestEffort("Bonjour") { activeBonjour.close() }
+
+        val activeRelayDiscovery = relayDiscovery
+        relayDiscovery = null
+        if (activeRelayDiscovery != null) {
+            closeBestEffort("relay discovery") { activeRelayDiscovery.close() }
+        }
+        relayChannel = null
+        synchronized(relayTimingLock) {
+            val forwarder = relayTimingForwarder
+            relayTimingForwarder = null
+            if (forwarder != null) {
+                closeBestEffort("relay timing forwarder") { forwarder.close() }
+            }
+        }
+        (media as? CarPlayMediaEngine)?.let { engine ->
+            engine.relayEphemeralHook = null
+            engine.relayTimingPeerHook = null
+        }
 
         val activeHotspot = hotspot
         hotspot = null
@@ -1663,6 +2146,42 @@ class CarPlayController(
                     !it.equals(ADAPTER_ADDRESS_PLACEHOLDER, ignoreCase = true)
             }
             ?: airPlayConfig.btMac
+    }
+
+    /** One-shot dump so a field log shows every interface, ARP neighbor and route. */
+    private fun debugLogNetworkTopology() {
+        try {
+            val interfaces = java.net.NetworkInterface.getNetworkInterfaces()
+            if (interfaces != null) {
+                for (networkInterface in java.util.Collections.list(interfaces)) {
+                    val addresses = networkInterface.interfaceAddresses
+                        .joinToString(", ") { ia ->
+                            (ia.address?.hostAddress ?: "?")
+                                .substringBefore('%') + "/" + ia.networkPrefixLength
+                        }
+                    val up = try {
+                        networkInterface.isUp.toString()
+                    } catch (_: Exception) {
+                        "?"
+                    }
+                    debugLog("net if=${networkInterface.name} up=$up addrs=[$addresses]")
+                }
+            }
+        } catch (error: Exception) {
+            debugLog("net topology interfaces failed: ${error.message}")
+        }
+        dumpProcFile("arp", "/proc/net/arp")
+        dumpProcFile("route", "/proc/net/route")
+    }
+
+    private fun dumpProcFile(tag: String, path: String) {
+        try {
+            val lines = java.io.File(path).readLines()
+            debugLog("net $tag ($path): ${lines.size} line(s)")
+            lines.take(MAX_PROC_DUMP_LINES).forEach { line -> debugLog("net $tag: $line") }
+        } catch (error: Exception) {
+            debugLog("net $tag unreadable: ${error.message}")
+        }
     }
 
     private fun hostAddressText(address: InetAddress): String {
@@ -1848,7 +2367,7 @@ class CarPlayController(
         CarPlayStatus.WaitingForPairedIphone ->
             "STEP bt/select: waiting for a paired or connected iPhone"
         CarPlayStatus.ConnectingBluetooth ->
-            "STEP bt/rfcomm: connecting to the iPhone iAP2 RFCOMM service"
+            "STEP bt/rfcomm: listening for the iPhone iAP2 RFCOMM connection"
         CarPlayStatus.RunningWireless ->
             "STEP iap2/wireless: Bluetooth control loop running"
         CarPlayStatus.WirelessActive ->
@@ -1880,8 +2399,14 @@ class CarPlayController(
     }
 
     companion object {
+        private const val MAX_PROC_DUMP_LINES = 60
         private const val IAP2_IPHONE_UUID = "00000000-deca-fade-deca-deafdecacafe"
+        // 2026-10-08: 配件侧 iAP2 UUID。实测 3 台 iPhone（iOS 26 / 27.0 / 27.2b3）在 SDP 里
+        // 从不暴露 …cacafe，车机拨号已死；真车与 Carlinkit 证实无线走反方向——车机监听 …cacaff。
+        private const val IAP2_ACCESSORY_UUID = "00000000-deca-fade-deca-deafdecacaff"
         private const val HOTSPOT_START_TIMEOUT_MILLIS = 60_000L
+        // Mux stream ids this side originates (timing dial); the Redmi uses low ids.
+        private const val RELAY_OUTBOUND_STREAM_ID_BASE = 30_000
         private const val WIFI_P2P_START_TIMEOUT_MILLIS = 20_000L
         private const val PAIR_TIMEOUT_MILLIS = 5 * 60_000L
         private const val VPN_CONNECT_TIMEOUT_MILLIS = 10_000L
@@ -1892,6 +2417,9 @@ class CarPlayController(
         private const val DEVICE_AVAILABILITY_POLL_INTERVAL_MILLIS = 2_000L
         private const val WIRELESS_HANDOFF_TIMEOUT_MILLIS = 45_000L
         private const val RFCOMM_CONNECT_TIMEOUT_MILLIS = 15_000L
+        private const val RFCOMM_ACCEPT_TIMEOUT_MILLIS = 30_000L
+        private const val USB_BRIDGE_PHONE_VID = 0x2717
+        private const val USB_BRIDGE_INIT_TIMEOUT_MILLIS = 90_000L
         private const val MAXIMUM_REENUMERATION_ATTEMPTS = 2
         private const val EXECUTOR_CLOSE_TIMEOUT_MILLIS = 2_000L
         private const val ADAPTER_ADDRESS_PLACEHOLDER = "02:00:00:00:00:00"

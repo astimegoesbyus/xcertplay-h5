@@ -21,6 +21,7 @@ enum class WirelessHotspotMode {
     WIFI_P2P,
     LOCAL_ONLY_HOTSPOT,
     MANUAL,
+    RELAY_AP,
 }
 
 enum class ManualHotspotBand {
