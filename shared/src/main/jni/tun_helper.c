@@ -77,14 +77,18 @@ static void addr_to_proc_hex(const struct in6_addr *addr, char out[33]) {
 
 /*
  * Wait until our address on the new interface clears the tentative flag
- * (kernel DAD). Returns 0 when ready, -ETIMEDOUT after ~3 s (caller may still
- * proceed — the address becomes usable momentarily).
+ * (kernel DAD). Returns 0 when ready, 1 when the address stayed tentative
+ * through the extended wait, 2 when it never appeared, or -errno when
+ * /proc/net/if_inet6 could not be read. The caller treats anything but 0 as
+ * a hard failure: a tentative or missing address cannot carry traffic, and
+ * proceeding anyway only moves the failure somewhere harder to read.
  */
 static int wait_for_dad(const char *ifname, const struct in6_addr *addr) {
     char want[33];
     addr_to_proc_hex(addr, want);
 
-    for (int round = 0; round < DAD_WAIT_ROUNDS; round++) {
+    int saw_tentative = 0;
+    for (int round = 0; round < DAD_WAIT_ROUNDS * 2; round++) {
         FILE *f = fopen("/proc/net/if_inet6", "r");
         if (f == NULL) return -errno;
         char line[256];
@@ -102,10 +106,17 @@ static int wait_for_dad(const char *ifname, const struct in6_addr *addr) {
             break;
         }
         fclose(f);
-        if (found && !tentative) return 0;
+        if (found && !tentative) {
+            ALOGI("[tun] DAD ready on %s after %d rounds", ifname, round + 1);
+            return 0;
+        }
+        if (found && tentative) saw_tentative = 1;
+        /* First window elapsed without the address ever appearing: it will
+         * not show up in the second window either. */
+        if (round + 1 == DAD_WAIT_ROUNDS && !saw_tentative) break;
         usleep(DAD_WAIT_USEC);
     }
-    return -ETIMEDOUT;
+    return saw_tentative ? 1 : 2;
 }
 
 /*
@@ -113,22 +124,59 @@ static int wait_for_dad(const char *ifname, const struct in6_addr *addr) {
  * 2026-12-02), and CAR_clone's helper creates it on the fly
  * (`mkdir -p /dev/net && mknod <path> c 10 200 && chmod 600 <path>`). The app
  * uid can write /dev on this permissive ROM, so do the same in-process before
- * opening. EEXIST on either step is fine (node left by an earlier run).
- * Returns 0 when the node should be openable, else the errno that stopped us.
+ * opening. A pre-existing path is NOT taken on faith: EEXIST only proves
+ * something is there, so verify it is the right character device (c 10 200)
+ * and rebuild it when it is not. Returns 0 when the node should be openable,
+ * else the errno that stopped us (the caller still attempts the open, and
+ * reports this errno separately from the open errno).
  */
 static int ensure_tun_node(void) {
-    if (mkdir("/dev/net", 0755) < 0 && errno != EEXIST) {
-        ALOGW("mkdir /dev/net failed: errno=%d (%s)", errno, strerror(errno));
-        return errno;
-    }
-    if (mknod(TUN_DEV_PATH, S_IFCHR | 0600, makedev(10, 200)) < 0) {
+    if (mkdir("/dev/net", 0755) < 0) {
         if (errno != EEXIST) {
-            ALOGW("mknod %s failed: errno=%d (%s)", TUN_DEV_PATH, errno, strerror(errno));
+            ALOGW("[tun] mkdir /dev/net failed: errno=%d (%s)", errno, strerror(errno));
             return errno;
         }
-        ALOGI("tun node %s already present", TUN_DEV_PATH);
+        struct stat dir_st;
+        if (stat("/dev/net", &dir_st) < 0 || !S_ISDIR(dir_st.st_mode)) {
+            ALOGW("[tun] /dev/net exists but is not a directory");
+            return ENOTDIR;
+        }
+    }
+
+    struct stat st;
+    if (lstat(TUN_DEV_PATH, &st) == 0) {
+        if (S_ISCHR(st.st_mode) && major(st.st_rdev) == 10 && minor(st.st_rdev) == 200) {
+            ALOGI("[tun] tun node %s already present (c 10 200)", TUN_DEV_PATH);
+        } else {
+            ALOGW("[tun] %s exists but is not c 10 200 (mode=%o rdev=%u:%u); rebuilding",
+                  TUN_DEV_PATH, (unsigned)st.st_mode, (unsigned)major(st.st_rdev),
+                  (unsigned)minor(st.st_rdev));
+            if (unlink(TUN_DEV_PATH) < 0) {
+                ALOGW("[tun] unlink %s failed: errno=%d (%s)", TUN_DEV_PATH, errno,
+                      strerror(errno));
+                return errno;
+            }
+            if (mknod(TUN_DEV_PATH, S_IFCHR | 0600, makedev(10, 200)) < 0) {
+                ALOGW("[tun] mknod %s failed: errno=%d (%s)", TUN_DEV_PATH, errno,
+                      strerror(errno));
+                return errno;
+            }
+            ALOGI("[tun] tun node %s rebuilt (c 10 200)", TUN_DEV_PATH);
+        }
+    } else if (errno == ENOENT) {
+        if (mknod(TUN_DEV_PATH, S_IFCHR | 0600, makedev(10, 200)) < 0) {
+            ALOGW("[tun] mknod %s failed: errno=%d (%s)", TUN_DEV_PATH, errno, strerror(errno));
+            return errno;
+        }
+        ALOGI("[tun] tun node %s created (c 10 200)", TUN_DEV_PATH);
     } else {
-        ALOGI("tun node %s created (c 10 200)", TUN_DEV_PATH);
+        ALOGW("[tun] lstat %s failed: errno=%d (%s)", TUN_DEV_PATH, errno, strerror(errno));
+        return errno;
+    }
+
+    if (access(TUN_DEV_PATH, R_OK | W_OK) < 0) {
+        ALOGW("[tun] access %s R/W failed: errno=%d (%s)", TUN_DEV_PATH, errno, strerror(errno));
+        return errno;
     }
     return 0;
 }
@@ -169,23 +217,27 @@ Java_com_shilapi_xcertplay_network_NativeTun_nativeCreateTun(JNIEnv *env, jobjec
     int ctl = -1;
 
     if (ioctl(tun_fd, TUNSETIFF, &ifr) < 0) {
-        throw_native_tun_error(env, errno, "TUNSETIFF");
+        throw_native_tun_error(env, errno, "[tun] TUNSETIFF");
         goto out;
     }
     /* ifr_name now holds the kernel-assigned interface name; keep our own copy. */
     char ifname[IFNAMSIZ];
     snprintf(ifname, sizeof(ifname), "%s", ifr.ifr_name);
-    ALOGI("TUN device created: %s", ifname);
+    ALOGI("[tun] TUN device created: %s (fd=%d)", ifname, tun_fd);
 
     ctl = socket(AF_INET6, SOCK_DGRAM, 0);
     if (ctl < 0) {
-        throw_native_tun_error(env, errno, "socket(AF_INET6) for ioctls");
+        char op[96];
+        snprintf(op, sizeof(op), "[tun] socket(AF_INET6) for ioctls on %s", ifname);
+        throw_native_tun_error(env, errno, op);
         goto out;
     }
 
     unsigned int ifindex = if_nametoindex(ifname);
     if (ifindex == 0) {
-        throw_native_tun_error(env, errno, "if_nametoindex");
+        char op[96];
+        snprintf(op, sizeof(op), "[tun] if_nametoindex %s", ifname);
+        throw_native_tun_error(env, errno, op);
         goto out;
     }
 
@@ -195,34 +247,59 @@ Java_com_shilapi_xcertplay_network_NativeTun_nativeCreateTun(JNIEnv *env, jobjec
     ifr6.ifr6_ifindex = ifindex;
     ifr6.ifr6_prefixlen = IPV6_PREFIX_LEN;
     if (ioctl(ctl, SIOCSIFADDR, &ifr6) < 0) {
-        throw_native_tun_error(env, errno, "SIOCSIFADDR");
+        char op[96];
+        snprintf(op, sizeof(op), "[tun] SIOCSIFADDR %s/%d on %s", addr_str, IPV6_PREFIX_LEN, ifname);
+        throw_native_tun_error(env, errno, op);
         goto out;
     }
+    ALOGI("[tun] address %s/%d assigned on %s", addr_str, IPV6_PREFIX_LEN, ifname);
 
     memset(&ifr, 0, sizeof(ifr));
     snprintf(ifr.ifr_name, IFNAMSIZ, "%s", ifname);
     ifr.ifr_mtu = mtu;
     if (ioctl(ctl, SIOCSIFMTU, &ifr) < 0) {
-        throw_native_tun_error(env, errno, "SIOCSIFMTU");
+        char op[96];
+        snprintf(op, sizeof(op), "[tun] SIOCSIFMTU %d on %s", mtu, ifname);
+        throw_native_tun_error(env, errno, op);
         goto out;
     }
 
     if (ioctl(ctl, SIOCGIFFLAGS, &ifr) < 0) {
-        throw_native_tun_error(env, errno, "SIOCGIFFLAGS");
+        char op[96];
+        snprintf(op, sizeof(op), "[tun] SIOCGIFFLAGS on %s", ifname);
+        throw_native_tun_error(env, errno, op);
         goto out;
     }
     /* Up + multicast. Deliberately no IFF_NOARP: Ipv6NcmBridge relies on the
      * kernel for link-local neighbor discovery on this interface. */
     ifr.ifr_flags |= IFF_UP | IFF_MULTICAST;
     if (ioctl(ctl, SIOCSIFFLAGS, &ifr) < 0) {
-        throw_native_tun_error(env, errno, "SIOCSIFFLAGS");
+        char op[96];
+        snprintf(op, sizeof(op), "[tun] SIOCSIFFLAGS UP|MULTICAST on %s", ifname);
+        throw_native_tun_error(env, errno, op);
         goto out;
     }
 
-    ALOGI("TUN %s up: %s/%d mtu=%d", ifname, addr_str, IPV6_PREFIX_LEN, mtu);
+    ALOGI("[tun] TUN %s up: %s/%d mtu=%d", ifname, addr_str, IPV6_PREFIX_LEN, mtu);
 
-    if (wait_for_dad(ifname, &addr) == -ETIMEDOUT) {
-        ALOGW("TUN %s DAD still tentative after ~3s; proceeding anyway", ifname);
+    int dad = wait_for_dad(ifname, &addr);
+    if (dad == 1) {
+        char op[96];
+        snprintf(op, sizeof(op), "[tun] DAD tentative timeout on %s", ifname);
+        throw_native_tun_error(env, ETIMEDOUT, op);
+        goto out;
+    }
+    if (dad == 2) {
+        char op[96];
+        snprintf(op, sizeof(op), "[tun] DAD address absent on %s", ifname);
+        throw_native_tun_error(env, EADDRNOTAVAIL, op);
+        goto out;
+    }
+    if (dad < 0) {
+        char op[96];
+        snprintf(op, sizeof(op), "[tun] DAD read /proc/net/if_inet6 for %s", ifname);
+        throw_native_tun_error(env, -dad, op);
+        goto out;
     }
 
     rc = tun_fd;
