@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- SessionLogFile writes to getExternalFilesDir(null)/logs/xcertplay.log -->
+    <external-files-path name="logs" path="logs/" />
+    <!-- Fallback when external files dir is unavailable: filesDir/logs/ -->
+    <files-path name="internal_logs" path="logs/" />
+</paths>

@@ -1,7 +1,11 @@
 package com.shilapi.xcertplay
 
 import android.Manifest
+import android.app.AlertDialog
 import android.content.ActivityNotFoundException
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
@@ -12,6 +16,9 @@ import android.graphics.Color
 import android.graphics.SurfaceTexture
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.hardware.display.DisplayManager
+import android.hardware.usb.UsbDevice
+import android.hardware.usb.UsbManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -45,6 +52,7 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.FileProvider
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -140,16 +148,6 @@ class CarPlayHostActivity : ComponentActivity() {
         locationReportingEnabled = locationReportingEnabled,
     )
 
-    private val vpnConsent =
-        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
-            awaitingVpnConsent = false
-            if (result.resultCode == RESULT_OK) {
-                vpnReady = true
-                maybeStartCarPlay()
-            } else {
-                setStatus("VPN consent was denied")
-            }
-        }
     private val wirelessPermissions =
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
             awaitingWirelessPermissions = false
@@ -292,7 +290,6 @@ class CarPlayHostActivity : ComponentActivity() {
     private var manualHotspotBand = ManualHotspotBand.AUTO
     private var manualHotspotChannel = 0
     private var manualHotspotSecurity = ManualHotspotSecurity.OPEN
-    private var awaitingVpnConsent = false
     private var awaitingWirelessPermissions = false
     private var awaitingLocationPermission = false
     private var vpnReady = false
@@ -387,6 +384,26 @@ class CarPlayHostActivity : ComponentActivity() {
         override fun onSurfaceTextureUpdated(texture: SurfaceTexture) = Unit
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        logUsbAttachIntent(intent)
+    }
+
+    // 2026-10-09: When the system launches us for a USB device attach (the
+    // usb_device_filter match), it also grants USB permission. Log both so
+    // bridge debugging can tell whether that grant actually happened.
+    private fun logUsbAttachIntent(intent: Intent?) {
+        if (intent?.action != UsbManager.ACTION_USB_DEVICE_ATTACHED) return
+        val device: UsbDevice? = intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
+        val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
+        appendLog(
+            "USB device attached vid=0x${device?.vendorId?.toString(16)} " +
+                "pid=0x${device?.productId?.toString(16)} name=${device?.deviceName} " +
+                "permissionGranted=$granted",
+        )
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         runCatching { DiPlayBootstrap.ensure(this) }
             .onFailure {
@@ -397,6 +414,7 @@ class CarPlayHostActivity : ComponentActivity() {
             }
         super.onCreate(savedInstanceState)
         initializeSessionLog()
+        logUsbAttachIntent(intent)
         darkMode = isDarkMode(resources.configuration.uiMode)
         advancedAudioChannelMappingSupported =
             resources.getBoolean(R.bool.config_advanced_audio_channel_mapping)
@@ -424,6 +442,7 @@ class CarPlayHostActivity : ComponentActivity() {
             "Host started; MFI target=${mfiTargetLabel(mfiTarget)}; " +
                 "transport=${if (wirelessEnabled) "wireless" else "wired"}",
         )
+        logDisplays()
         val reusedBackgroundSession = adoptBackgroundSession()
         microphoneAvailable =
             checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
@@ -507,14 +526,11 @@ class CarPlayHostActivity : ComponentActivity() {
             PackageManager.PERMISSION_GRANTED
 
     private fun requestVpnConsent() {
-        val consent = CarPlayVpnService.prepare(this)
-        if (consent == null) {
-            vpnReady = true
-            maybeStartCarPlay()
-        } else {
-            awaitingVpnConsent = true
-            vpnConsent.launch(consent)
-        }
+        // Wired CarPlay now uses the native TUN helper instead of VpnService,
+        // so no VPN user consent is required — and the HU's ROM would never
+        // bring the VpnService consent UI up anyway.
+        vpnReady = true
+        maybeStartCarPlay()
     }
 
     private fun requestWirelessPermissions() {
@@ -1234,6 +1250,21 @@ class CarPlayHostActivity : ComponentActivity() {
                 ViewGroup.LayoutParams.WRAP_CONTENT,
             ).apply { topMargin = dp(16) },
         )
+        content.addView(
+            Button(this).apply {
+                text = "View log file"
+                isAllCaps = false
+                textSize = 17f
+                setTextColor(MENU_BUTTON_TEXT)
+                backgroundTintList = ColorStateList.valueOf(MENU_ACCENT)
+                minHeight = dp(52)
+                setOnClickListener { shareSessionLog() }
+            },
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(12) },
+        )
 
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
             content.addView(
@@ -1729,6 +1760,86 @@ class CarPlayHostActivity : ComponentActivity() {
             appendLog("Debug logs ${if (debugLogsEnabled) "enabled" else "disabled"}")
             updateDebugOverlays()
         }
+
+    // 2026-10-09: the H5 file manager offers no copy/share for the log file
+    // (long-press shows only extract/delete/parse), so export from inside the
+    // app. Snapshot to a share copy first: the live file is still being
+    // appended by the log-writer thread. Provider paths cover logs/ only.
+    // 2026-12-02 (in-car): the ACTION_SEND chooser has no handler on this ROM
+    // ("没有应用可执行此操作"), so the snapshot now opens in an in-app viewer
+    // (scrollable, selectable, copyable); Share stays as a best-effort button.
+    private fun shareSessionLog() {
+        val source = sessionLog?.file
+        if (source == null || !source.isFile) {
+            Toast.makeText(this, "Log file is not available yet", Toast.LENGTH_LONG).show()
+            return
+        }
+        try {
+            val snapshot = File(source.parentFile, "xcertplay-log-share.txt")
+            source.inputStream().use { input ->
+                snapshot.outputStream().use { output -> input.copyTo(output) }
+            }
+            val totalBytes = snapshot.length()
+            val maxBytes = 512 * 1024
+            val bytes = snapshot.inputStream().use { input ->
+                if (totalBytes > maxBytes) input.skip(totalBytes - maxBytes)
+                input.readBytes()
+            }
+            val header = if (totalBytes > maxBytes) {
+                "[showing last ${bytes.size} of $totalBytes bytes]\n"
+            } else {
+                ""
+            }
+            val text = header + String(bytes, Charsets.UTF_8)
+            val textView = TextView(this).apply {
+                setText(text)
+                typeface = Typeface.MONOSPACE
+                textSize = 11f
+                setTextIsSelectable(true)
+                setPadding(dp(16), dp(12), dp(16), dp(12))
+            }
+            val scrollView = ScrollView(this).apply { addView(textView) }
+            appendLog("Log snapshot opened in viewer ($totalBytes bytes)")
+            AlertDialog.Builder(this)
+                .setTitle("xcertplay.log — $totalBytes bytes")
+                .setView(scrollView)
+                .setPositiveButton("Copy all") { _, _ ->
+                    val clipboard =
+                        getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    clipboard.setPrimaryClip(ClipData.newPlainText("xcertplay.log", text))
+                    Toast.makeText(this, "Log copied", Toast.LENGTH_SHORT).show()
+                }
+                .setNeutralButton("Share") { _, _ ->
+                    try {
+                        val uri = FileProvider.getUriForFile(
+                            this,
+                            "$packageName.logfile",
+                            snapshot,
+                        )
+                        val send = Intent(Intent.ACTION_SEND).apply {
+                            type = "text/plain"
+                            putExtra(Intent.EXTRA_STREAM, uri)
+                            putExtra(Intent.EXTRA_SUBJECT, "xcertplay.log")
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }
+                        startActivity(Intent.createChooser(send, "Share log file"))
+                    } catch (error: ActivityNotFoundException) {
+                        appendLog("Share log: no handler on this device: ${error.message}")
+                        Toast.makeText(
+                            this,
+                            "No app on this device can handle sharing",
+                            Toast.LENGTH_LONG,
+                        ).show()
+                    }
+                }
+                .setNegativeButton("Close", null)
+                .show()
+            scrollView.post { scrollView.fullScroll(View.FOCUS_DOWN) }
+        } catch (error: Exception) {
+            appendLog("Open log failed: ${error.javaClass.simpleName}: ${error.message}")
+            Toast.makeText(this, "Could not open log file", Toast.LENGTH_LONG).show()
+        }
+    }
 
     private fun openSystemBluetoothSettings() {
         try {
@@ -2227,6 +2338,7 @@ class CarPlayHostActivity : ComponentActivity() {
             }
             add(WirelessHotspotMode.LOCAL_ONLY_HOTSPOT to "LocalOnlyHotspot")
             add(WirelessHotspotMode.MANUAL to "Manual hotspot")
+            add(WirelessHotspotMode.RELAY_AP to "Redmi relay AP")
         }
         var selectedId = View.NO_ID
         for ((mode, label) in modes) {
@@ -2436,6 +2548,7 @@ class CarPlayHostActivity : ComponentActivity() {
         WirelessHotspotMode.WIFI_P2P -> "Wi-Fi P2P (5 GHz)"
         WirelessHotspotMode.LOCAL_ONLY_HOTSPOT -> "LocalOnlyHotspot"
         WirelessHotspotMode.MANUAL -> "Manual hotspot"
+        WirelessHotspotMode.RELAY_AP -> "Redmi relay AP"
     }
 
     private fun menuText(
@@ -2651,7 +2764,7 @@ class CarPlayHostActivity : ComponentActivity() {
             microphone = microphoneAvailable,
             manufacturer = normalizedManufacturer(),
             model = normalizedModel(),
-            oemLabel = oemLabel,
+            oemLabel = oemLabel.ifBlank { "红旗" },
             icons = listOf(loadAirPlayIcon()),
         )
     }
@@ -2811,6 +2924,7 @@ class CarPlayHostActivity : ComponentActivity() {
         videoHeight = videoHeight,
         preferSoftwareHevcDecoder = hevcSoftwareDecoderEnabled,
         advancedAudioChannelMapping = advancedAudioChannelMapping,
+        appContext = applicationContext,
         onScreenStreamActiveChanged = { type, active ->
             onScreenStreamStateChanged(controllerGeneration, type, active)
         },
@@ -2859,6 +2973,16 @@ class CarPlayHostActivity : ComponentActivity() {
                     setConnectionStage("Transport error; reconnecting")
                     appendLog("CarPlay transport error: $message; reconnecting from scratch")
                     reconnectAfterLoss("CarPlay transport error: $message")
+                }
+            }
+
+            override fun onHostUiRequested(session: AirPlaySession) {
+                runOnUiThread {
+                    if (controllerGeneration != restartGeneration) {
+                        return@runOnUiThread
+                    }
+                    appendLog("OEM icon tapped: returning to host UI")
+                    finish()
                 }
             }
 
@@ -3387,6 +3511,27 @@ class CarPlayHostActivity : ComponentActivity() {
         val now = System.currentTimeMillis()
         appendFileLog(message, now)
         if (debugLogsEnabled && !menuOpen) appendScreenLog(now, message)
+    }
+
+    // One-time startup dump of every display Android can see. On the H5 this
+    // settles whether the instrument cluster is a secondary Android display
+    // (and its resolution) before any cluster-projection work starts.
+    private fun logDisplays() {
+        val manager = getSystemService(DisplayManager::class.java) ?: run {
+            appendLog("displays: DisplayManager unavailable")
+            return
+        }
+        val displays = manager.displays
+        appendLog("displays: count=${displays.size}")
+        for (display in displays) {
+            val mode = display.mode
+            appendLog(
+                "display id=${display.displayId} name=${display.name} " +
+                    "state=${display.state} flags=${display.flags} " +
+                    "mode=${mode.physicalWidth}x${mode.physicalHeight}" +
+                    "@${"%.1f".format(mode.refreshRate)}",
+            )
+        }
     }
 
     private fun appendScreenLog(timestampMillis: Long, message: String) {

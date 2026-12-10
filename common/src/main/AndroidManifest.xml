@@ -27,6 +27,17 @@
                 android:resource="@xml/usb_device_filter" />
         </activity>
 
+        <!-- Log sharing: only the logs/ directory (see log_file_paths.xml) -->
+        <provider
+            android:name="com.shilapi.xcertplay.LogFileProvider"
+            android:authorities="${applicationId}.logfile"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/log_file_paths" />
+        </provider>
+
         <activity
             android:name="com.shilapi.xcertplay.ImageCropActivity"
             android:exported="false"
