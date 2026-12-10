@@ -34,14 +34,79 @@ object EthernetIpv6Codec {
         )
     }
 
-    /** Returns an allocation-light view for callers that can consume the payload in place. */
+    /**
+     * Returns an allocation-light view for callers that can consume the payload in place.
+     *
+     * The IPv6 payload is validated, not just framed: version must be 6 and the
+     * payload-length field must fit inside the frame. Anything else returns
+     * null so malformed frames neither reach the TUN nor teach the bridge a
+     * peer MAC. Trailing bytes past the declared payload (Ethernet padding)
+     * are excluded from payloadLength.
+     */
     fun parseIpv6View(frame: ByteArray): Ipv6FrameView? {
-        if (frame.size <= HEADER_BYTES || readU16(frame, 12) != ETHERTYPE_IPV6) return null
+        if (frame.size < HEADER_BYTES + IPV6_HEADER_BYTES || readU16(frame, 12) != ETHERTYPE_IPV6) {
+            return null
+        }
+        if ((frame[HEADER_BYTES].toInt() ushr 4 and 0x0f) != 6) return null
+        val available = frame.size - HEADER_BYTES
+        val declared = readU16(frame, HEADER_BYTES + IPV6_PAYLOAD_LENGTH_OFFSET)
+        val payloadLength = if (declared == 0) {
+            // Zero means a jumbogram option carries the real length; our link
+            // never produces those, so fall back to the frame size.
+            available
+        } else {
+            if (IPV6_HEADER_BYTES + declared > available) return null
+            IPV6_HEADER_BYTES + declared
+        }
         return Ipv6FrameView(
             sourceMac = frame.copyOfRange(6, 12),
             payloadOffset = HEADER_BYTES,
-            payloadLength = frame.size - HEADER_BYTES,
+            payloadLength = payloadLength,
         )
+    }
+
+    /** True for a usable unicast station address: not zero, not multicast/broadcast. */
+    fun isUnicastMac(mac: ByteArray): Boolean {
+        if (mac.size != MAC_BYTES) return false
+        if (mac.all { it.toInt() == 0 }) return false
+        return mac[0].toInt() and 0x01 == 0
+    }
+
+    /**
+     * Walks the IPv6 extension-header chain and returns the offset of the
+     * upper-layer header plus its protocol number, or null when the chain is
+     * truncated or malformed. For logging/diagnostics only; forwarding never
+     * depends on the upper layer.
+     */
+    fun upperLayer(ipv6: ByteArray, offset: Int, length: Int): Pair<Int, Int>? {
+        if (length < IPV6_HEADER_BYTES || offset + IPV6_HEADER_BYTES > ipv6.size) return null
+        var next = ipv6[offset + IPV6_NEXT_HEADER_OFFSET].toInt() and 0xff
+        var cursor = offset + IPV6_HEADER_BYTES
+        val end = offset + length
+        while (true) {
+            when (next) {
+                0, 43, 60 -> { // hop-by-hop, routing, destination options: length in 8-byte units
+                    if (cursor + 2 > end) return null
+                    val headerBytes = ((ipv6[cursor + 1].toInt() and 0xff) + 1) * 8
+                    if (cursor + headerBytes > end) return null
+                    next = ipv6[cursor].toInt() and 0xff
+                    cursor += headerBytes
+                }
+                44 -> { // fragment: fixed 8 bytes
+                    if (cursor + 8 > end) return null
+                    next = ipv6[cursor].toInt() and 0xff
+                    cursor += 8
+                }
+                51 -> { // AH: length in 4-byte units minus 2
+                    if (cursor + 2 > end) return null
+                    val headerBytes = ((ipv6[cursor + 1].toInt() and 0xff) + 2) * 4
+                    if (cursor + headerBytes > end) return null
+                    next = ipv6[cursor].toInt() and 0xff
+                    cursor += headerBytes
+                }
+                else -> return cursor to next
+            }
+        }
     }
 
     fun build(sourceMac: ByteArray, destinationMac: ByteArray, ipv6: ByteArray): ByteArray {
