@@ -19,6 +19,7 @@ import java.io.IOException
 import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.atomic.AtomicBoolean
@@ -87,15 +88,22 @@ class CarPlayVpnService : VpnService() {
             }
             require(hostMac.size == 6) { "hostMac must be 6 bytes" }
 
-            val tunFd = Builder()
-                .addAddress(linkLocal, LINK_PREFIX)
-                .addRoute(LINK_LOCAL_ROUTE, LINK_PREFIX)
-                .setSession(SESSION_NAME)
-                .setMtu(TUN_MTU)
-                .setBlocking(true)
-                .establish()
-                ?: throw IOException("VpnService.establish returned null")
+            val tunFd = try {
+                // Wired path: this HU's ROM never brings VpnService up, so the
+                // TUN is created with raw ioctls instead — no user consent needed.
+                // (The kernel's connected fe80::/64 route covers the iPhone's
+                // link-local peer; no extra route is required.)
+                NativeTun.create(linkLocal, TUN_MTU)
+            } catch (error: NativeTunException) {
+                throw IOException("native TUN setup failed: ${error.message}", error)
+            }
             tun = tunFd
+
+            // Binding a link-local IPv6 address requires its scope id: the kernel
+            // rejects scope-0 link-local binds with EINVAL (__inet6_bind), so the
+            // literal from getByName cannot be bound directly. Resolve the scoped
+            // instance the kernel assigned to the TUN interface we just created.
+            val bindAddress = resolveScopedLinkLocal(address)
 
             val ipv6Bridge = Ipv6NcmBridge(ncm, tunFd, hostMac) { error ->
                 onTransportError(generation, listener, error)
@@ -105,7 +113,7 @@ class CarPlayVpnService : VpnService() {
 
             startAirPlayServer(
                 generation,
-                AirPlayAttachment(address, config, identity, pairings, mfi, listener, media),
+                AirPlayAttachment(bindAddress, config, identity, pairings, mfi, listener, media),
             )
             AttachResult.Started
         } catch (error: Exception) {
@@ -157,6 +165,29 @@ class CarPlayVpnService : VpnService() {
     override fun onDestroy() {
         detach()
         super.onDestroy()
+    }
+
+    /**
+     * Finds the scoped instance of [address] on the interface that carries it.
+     * Throws if no interface carries the address (binding would fail anyway).
+     */
+    private fun resolveScopedLinkLocal(address: Inet6Address): Inet6Address {
+        val interfaces = NetworkInterface.getNetworkInterfaces()
+        while (interfaces.hasMoreElements()) {
+            val iface = interfaces.nextElement()
+            val addresses = iface.inetAddresses
+            while (addresses.hasMoreElements()) {
+                val candidate = addresses.nextElement()
+                if (candidate is Inet6Address && candidate.address.contentEquals(address.address)) {
+                    Log.i(
+                        TAG,
+                        "airplay bind address ${address.hostAddress} on ${iface.name} scope=${candidate.scopeId}",
+                    )
+                    return candidate
+                }
+            }
+        }
+        throw IOException("no interface carries ${address.hostAddress}; cannot bind link-local listener")
     }
 
     private fun startAirPlayServer(
