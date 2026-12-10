@@ -76,7 +76,7 @@ class CarPlayVpnService : VpnService() {
         media: AirPlayMediaHandler,
     ): AttachResult {
         if (active.get()) {
-            Log.i(TAG, "replacing stale NCM/VPN attachment")
+            Log.i(TAG, "[transport] replacing stale NCM/VPN attachment")
             releaseLocked()
         }
         active.set(true)
@@ -95,7 +95,7 @@ class CarPlayVpnService : VpnService() {
                 // link-local peer; no extra route is required.)
                 NativeTun.create(linkLocal, TUN_MTU)
             } catch (error: NativeTunException) {
-                throw IOException("native TUN setup failed: ${error.message}", error)
+                throw IOException("[tun] native TUN setup failed: ${error.message}", error)
             }
             tun = tunFd
 
@@ -108,8 +108,16 @@ class CarPlayVpnService : VpnService() {
             val ipv6Bridge = Ipv6NcmBridge(ncm, tunFd, hostMac) { error ->
                 onTransportError(generation, listener, error)
             }
-            ipv6Bridge.start()
+            // Assign before start(): if start() throws partway (second pump
+            // thread fails to launch), releaseLocked() must still be able to
+            // close this bridge instead of leaking a live pump thread.
             bridge = ipv6Bridge
+            try {
+                ipv6Bridge.start()
+            } catch (error: Exception) {
+                runCatching { ipv6Bridge.close() }
+                throw error
+            }
 
             startAirPlayServer(
                 generation,
@@ -117,6 +125,7 @@ class CarPlayVpnService : VpnService() {
             )
             AttachResult.Started
         } catch (error: Exception) {
+            Log.e(TAG, "[transport] wired attach failed, rolling back: ${error.message}", error)
             releaseLocked()
             AttachResult.Failed(error.message ?: error.javaClass.simpleName)
         }
