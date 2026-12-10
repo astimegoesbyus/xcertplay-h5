@@ -248,11 +248,27 @@ class ManualHotspotManager(
 
     private fun NetworkInterface.hotspotAddress(): InetAddress? {
         var ipv6: Inet6Address? = null
+        var firstIpv4: Inet4Address? = null
+        var siteLocalIpv4: Inet4Address? = null
+        var private192Ipv4: Inet4Address? = null
         for (address in Collections.list(inetAddresses)) {
             if (address is Inet4Address && !address.isLoopbackAddress &&
                 !address.isLinkLocalAddress
             ) {
-                return address
+                // An AP interface can carry several IPv4 addresses; the
+                // hotspot clients live on the gateway subnet (typically
+                // 192.168.x), which is the address they can actually reach.
+                // The old first-match used enumeration order and could pick
+                // a second address (e.g. 172.20.4.3) that is invisible to
+                // clients, so prefer 192.168, then site-local, then first.
+                if (firstIpv4 == null) firstIpv4 = address
+                val bytes = address.address
+                if (bytes[0] == 192.toByte() && bytes[1] == 168.toByte()) {
+                    if (private192Ipv4 == null) private192Ipv4 = address
+                } else if (address.isSiteLocalAddress && siteLocalIpv4 == null) {
+                    siteLocalIpv4 = address
+                }
+                continue
             }
             if (address is Inet6Address && address.isLinkLocalAddress) {
                 if (ipv6 == null) {
@@ -268,7 +284,7 @@ class ManualHotspotManager(
                 }
             }
         }
-        return ipv6
+        return private192Ipv4 ?: siteLocalIpv4 ?: firstIpv4 ?: ipv6
     }
 
     private fun frequencyFromConnectionInfo(): Int? {

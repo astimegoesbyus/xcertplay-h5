@@ -8,6 +8,7 @@ enum class WirelessHotspotBackend(val label: String) {
     WIFI_P2P("Wi-Fi P2P"),
     LOCAL_ONLY_HOTSPOT("LocalOnlyHotspot"),
     MANUAL_HOTSPOT("Manual hotspot"),
+    RELAY_AP("Redmi relay AP"),
 }
 
 /** The live Wi-Fi credentials and interface details for one wireless CarPlay hotspot. */

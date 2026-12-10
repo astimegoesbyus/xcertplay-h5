@@ -105,10 +105,14 @@ class CarPlayBonjour(
     private val identity: AirPlayIdentity,
     private val advertisedHost: String? = null,
     private val onEvent: (CarPlayBonjourEvent) -> Unit = {},
+    private val onLog: (String) -> Unit = {},
 ) : Closeable {
-    private val nsdManager = (context.applicationContext ?: context)
+    private val appContext = context.applicationContext ?: context
+    private val nsdManager = appContext
         .getSystemService(Context.NSD_SERVICE) as NsdManager
     private val services = LinkedBlockingQueue<NsdServiceInfo>()
+    private val endpointQueue =
+        LinkedBlockingQueue<Pair<CarPlayBonjourEndpoint, InetAddress>>()
     private val seenServices = ConcurrentHashMap.newKeySet<String>()
     private val lifecycleLock = Any()
     private val localAdvertisedAddress = advertisedHostAddress()
@@ -118,35 +122,47 @@ class CarPlayBonjour(
     private var closed = false
     private var registrationRequested = false
     private var discoveryRequested = false
+    private var rawDiscovery: RawMdnsDiscovery? = null
     @Volatile
     private var worker: Thread? = null
     @Volatile
     private var activeSocket: Socket? = null
 
     private val registrationListener = object : NsdManager.RegistrationListener {
-        override fun onServiceRegistered(serviceInfo: NsdServiceInfo) = Unit
+        override fun onServiceRegistered(serviceInfo: NsdServiceInfo) {
+            onLog(
+                "wireless bonjour: NSD _airplay registered " +
+                    "name=${serviceInfo.serviceName ?: config.deviceName}",
+            )
+        }
 
         override fun onRegistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
             Log.w(TAG, "AirPlay NSD registration failed code=$errorCode")
+            onLog("wireless bonjour: NSD _airplay registration FAILED code=$errorCode")
         }
 
         override fun onServiceUnregistered(serviceInfo: NsdServiceInfo) = Unit
 
         override fun onUnregistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
             Log.w(TAG, "AirPlay NSD unregistration failed code=$errorCode")
+            onLog("wireless bonjour: NSD _airplay unregistration FAILED code=$errorCode")
         }
     }
 
     private val discoveryListener = object : NsdManager.DiscoveryListener {
         override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
             Log.w(TAG, "CarPlay control discovery failed code=$errorCode")
+            onLog("wireless bonjour: NSD discovery FAILED code=$errorCode")
         }
 
         override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {
             Log.w(TAG, "CarPlay control discovery stop failed code=$errorCode")
+            onLog("wireless bonjour: NSD discovery stop FAILED code=$errorCode")
         }
 
-        override fun onDiscoveryStarted(serviceType: String) = Unit
+        override fun onDiscoveryStarted(serviceType: String) {
+            onLog("wireless bonjour: NSD discovery started type=$serviceType")
+        }
 
         override fun onDiscoveryStopped(serviceType: String) = Unit
 
@@ -154,6 +170,7 @@ class CarPlayBonjour(
             if (closed) return
             val name = serviceInfo.serviceName ?: return
             val type = serviceInfo.serviceType ?: CARPLAY_CONTROL_SERVICE_TYPE
+            onLog("wireless bonjour: NSD found $name ($type) — NSD discovery path alive")
             val key = "$type|$name"
             if (!seenServices.add(key)) return
             services.offer(serviceInfo)
@@ -185,6 +202,7 @@ class CarPlayBonjour(
                     isDaemon = true
                     start()
                 }
+                startRawDiscovery()
             } catch (error: RuntimeException) {
                 closed = true
                 if (registrationRequested) {
@@ -202,6 +220,61 @@ class CarPlayBonjour(
         }
     }
 
+    /**
+     * Raw mDNS fallback: NSD only hears networks the Android framework
+     * manages. When the hotspot lives on a vendor interface, NSD discovery is
+     * deaf there, so query the interface directly and feed complete endpoints
+     * into the same resolve/probe pipeline as NSD results.
+     */
+    private fun startRawDiscovery() {
+        val bindAddress = localAdvertisedAddress
+        if (bindAddress == null) {
+            onLog("wireless bonjour raw: skipped (no advertised host address)")
+            return
+        }
+        try {
+            val advertisement = RawMdnsAdvertisement(
+                serviceType = AIRPLAY_SERVICE_TYPE,
+                instanceName = config.deviceName,
+                port = config.port,
+                hostName = rawAdvertisedHostName(),
+                txtRecords = CarPlayBonjourProtocol.airPlayTxtRecords(config, identity),
+            )
+            val discovery = RawMdnsDiscovery(
+                context = appContext,
+                bindAddress = bindAddress,
+                advertisement = advertisement,
+                onLog = onLog,
+                onService = { serviceName, host, port, attributes ->
+                    val hostText = host.hostAddress
+                    if (!closed && hostText != null) {
+                        val endpoint = CarPlayBonjourEndpoint(
+                            serviceName = serviceName,
+                            host = hostText,
+                            port = port,
+                            bluetoothId = attributes["id"]?.takeIf { it.isNotBlank() },
+                        )
+                        endpointQueue.offer(endpoint to host)
+                    }
+                },
+            )
+            rawDiscovery = discovery
+            discovery.start()
+        } catch (error: Exception) {
+            Log.w(TAG, "Raw mDNS discovery failed to start", error)
+            onLog("wireless bonjour raw: failed to start (${error.message})")
+        }
+    }
+
+    /** DNS label derived from the advertised device name, e.g. "carplay-ultra.local". */
+    private fun rawAdvertisedHostName(): String {
+        val label = config.deviceName.lowercase()
+            .map { ch -> if (ch in 'a'..'z' || ch in '0'..'9' || ch == '-') ch else '-' }
+            .joinToString("")
+            .trim('-')
+        return "${label.ifEmpty { "carplay" }}.local"
+    }
+
     override fun close() {
         val workerToJoin: Thread?
         synchronized(lifecycleLock) {
@@ -215,9 +288,14 @@ class CarPlayBonjour(
                 discoveryRequested = false
                 runCatching { nsdManager.stopServiceDiscovery(discoveryListener) }
             }
+            rawDiscovery?.let { discovery ->
+                runCatching { discovery.close() }
+            }
+            rawDiscovery = null
             activeSocket?.let { socket -> runCatching { socket.close() } }
             activeSocket = null
             services.clear()
+            endpointQueue.clear()
             workerToJoin = worker
             worker = null
             workerToJoin?.interrupt()
@@ -265,14 +343,26 @@ class CarPlayBonjour(
                 services.poll(WORKER_POLL_MILLIS, TimeUnit.MILLISECONDS)
             } catch (_: InterruptedException) {
                 return
-            } ?: continue
+            }
             if (closed) return
-            try {
-                handleService(service)
-            } catch (_: InterruptedException) {
-                return
-            } catch (error: Exception) {
-                if (!closed) Log.w(TAG, "CarPlay control service handling failed", error)
+            if (service != null) {
+                try {
+                    handleService(service)
+                } catch (_: InterruptedException) {
+                    return
+                } catch (error: Exception) {
+                    if (!closed) Log.w(TAG, "CarPlay control service handling failed", error)
+                }
+            }
+            while (!closed) {
+                val pending = endpointQueue.poll() ?: break
+                try {
+                    handleEndpoint(pending.first, pending.second)
+                } catch (_: InterruptedException) {
+                    return
+                } catch (error: Exception) {
+                    if (!closed) Log.w(TAG, "CarPlay control service handling failed", error)
+                }
             }
         }
     }
@@ -294,6 +384,10 @@ class CarPlayBonjour(
             port = port,
             bluetoothId = bluetoothId,
         )
+        handleEndpoint(endpoint, address)
+    }
+
+    private fun handleEndpoint(endpoint: CarPlayBonjourEndpoint, address: InetAddress) {
         emit(CarPlayBonjourEvent.Resolved(endpoint))
         probe(endpoint, address)?.let(::emit)
     }
