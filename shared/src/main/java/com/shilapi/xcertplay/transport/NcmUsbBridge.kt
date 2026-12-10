@@ -346,6 +346,8 @@ class NcmUsbBridge internal constructor(
                         "Android could not select the NCM data alternate setting",
                     )
                 }
+                verifyDataAlternateSetting(connection, function)
+                ncmControlHandshake(connection, function.control.id)
                 Log.i(
                     IphoneCarPlayConfiguration.TAG,
                     "ncm status endpoint=${function.statusIn?.address?.let { "0x${it.toString(16)}" } ?: "none"}",
@@ -370,6 +372,109 @@ class NcmUsbBridge internal constructor(
                 if (error is IphoneUsbException) throw error
                 throw IphoneUsbException.DeviceUnavailable("Android NCM open failed", error)
             }
+        }
+
+        /**
+         * setInterface returning true only proves Android accepted the request, not that the
+         * device switched alternate settings (the endpoints live in alt 1; a device still on
+         * alt 0 silently never moves bulk data). Read the setting back with GET_INTERFACE and
+         * retry once. If the probe itself fails, log and proceed as before; if the device
+         * provably stays on the wrong alt, fail visibly instead of hanging on silent bulk IN.
+         */
+        private fun verifyDataAlternateSetting(
+            connection: UsbDeviceConnection,
+            function: NcmFunctionDiscovery.NcmFunction,
+        ) {
+            val wanted = function.data.alternateSetting
+            repeat(2) { attempt ->
+                val buffer = ByteArray(1)
+                val length = connection.controlTransfer(
+                    UsbConstants.USB_DIR_IN or UsbConstants.USB_TYPE_STANDARD or
+                        USB_RECIP_INTERFACE,
+                    USB_REQUEST_GET_INTERFACE,
+                    0,
+                    function.data.id,
+                    buffer,
+                    buffer.size,
+                    USB_CONTROL_TIMEOUT_MILLIS,
+                )
+                if (length < 1) {
+                    Log.w(
+                        IphoneCarPlayConfiguration.TAG,
+                        "GET_INTERFACE probe failed rc=$length; data alt unverified",
+                    )
+                    return
+                }
+                val actual = buffer[0].toInt() and 0xff
+                Log.i(
+                    IphoneCarPlayConfiguration.TAG,
+                    "GET_INTERFACE iface=${function.data.id} alt=$actual wanted=$wanted attempt=$attempt",
+                )
+                if (actual == wanted) return
+                if (attempt == 0) {
+                    val retried = connection.setInterface(function.data)
+                    Log.w(
+                        IphoneCarPlayConfiguration.TAG,
+                        "data alt mismatch; setInterface retry ok=$retried",
+                    )
+                }
+            }
+            throw IphoneUsbException.DeviceUnavailable(
+                "NCM data interface stayed on the wrong alternate setting",
+            )
+        }
+
+        /**
+         * CDC-NCM control handshake: read NTB parameters, then set our IN NTB size.
+         * The spec default should work without it, but the reference implementation on this
+         * hardware always sends both; failures here are logged, not fatal.
+         */
+        private fun ncmControlHandshake(connection: UsbDeviceConnection, controlInterfaceId: Int) {
+            val params = ByteArray(NTB_PARAMETERS_BYTES)
+            val paramsLength = connection.controlTransfer(
+                UsbConstants.USB_DIR_IN or UsbConstants.USB_TYPE_CLASS or
+                    USB_RECIP_INTERFACE,
+                USB_REQUEST_GET_NTB_PARAMETERS,
+                0,
+                controlInterfaceId,
+                params,
+                params.size,
+                USB_CONTROL_TIMEOUT_MILLIS,
+            )
+            if (paramsLength >= 8) {
+                val ntbInMaxSize = (params[4].toInt() and 0xff) or
+                    ((params[5].toInt() and 0xff) shl 8) or
+                    ((params[6].toInt() and 0xff) shl 16) or
+                    ((params[7].toInt() and 0xff) shl 24)
+                Log.i(
+                    IphoneCarPlayConfiguration.TAG,
+                    "GET_NTB_PARAMETERS rc=$paramsLength dwNtbInMaxSize=$ntbInMaxSize",
+                )
+            } else {
+                Log.w(
+                    IphoneCarPlayConfiguration.TAG,
+                    "GET_NTB_PARAMETERS failed rc=$paramsLength",
+                )
+            }
+            val size = ByteArray(4)
+            size[0] = (NTB_INPUT_SIZE and 0xff).toByte()
+            size[1] = ((NTB_INPUT_SIZE shr 8) and 0xff).toByte()
+            size[2] = ((NTB_INPUT_SIZE shr 16) and 0xff).toByte()
+            size[3] = ((NTB_INPUT_SIZE shr 24) and 0xff).toByte()
+            val setLength = connection.controlTransfer(
+                UsbConstants.USB_DIR_OUT or UsbConstants.USB_TYPE_CLASS or
+                    USB_RECIP_INTERFACE,
+                USB_REQUEST_SET_NTB_INPUT_SIZE,
+                0,
+                controlInterfaceId,
+                size,
+                size.size,
+                USB_CONTROL_TIMEOUT_MILLIS,
+            )
+            Log.i(
+                IphoneCarPlayConfiguration.TAG,
+                "SET_NTB_INPUT_SIZE=$NTB_INPUT_SIZE rc=$setLength",
+            )
         }
 
         private fun readNcmHostMac(connection: UsbDeviceConnection, controlInterfaceId: Int): ByteArray? {
@@ -419,7 +524,13 @@ class NcmUsbBridge internal constructor(
             joinToString(":") { byte -> "%02x".format(byte.toInt() and 0xff) }
 
         private const val USB_INTERFACE_DESCRIPTOR_TYPE = 0x04
+        private const val USB_RECIP_INTERFACE = 0x01
         private const val USB_REQUEST_GET_DESCRIPTOR = 0x06
+        private const val USB_REQUEST_GET_INTERFACE = 0x0A
+        private const val USB_REQUEST_GET_NTB_PARAMETERS = 0x80
+        private const val USB_REQUEST_SET_NTB_INPUT_SIZE = 0x86
+        private const val NTB_PARAMETERS_BYTES = 28
+        private const val NTB_INPUT_SIZE = 32 * 1024
         private const val USB_STRING_DESCRIPTOR_TYPE = 0x03
         private const val CDC_FUNCTIONAL_DESCRIPTOR_TYPE = 0x24
         private const val CDC_ETHERNET_SUBTYPE = 0x0f

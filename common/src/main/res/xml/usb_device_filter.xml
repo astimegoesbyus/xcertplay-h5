@@ -2,4 +2,15 @@
 <resources>
     <!-- CH341 USB\VID_1A86&PID_5512&REV_0304 -->
     <usb-device vendor-id="6790" product-id="21778" />
+    <!-- AOA accessory mode (bridge phone after host handshake): Google VID 18D1, PID 2D00/2D01 -->
+    <usb-device vendor-id="6353" product-id="11520" />
+    <usb-device vendor-id="6353" product-id="11521" />
+    <!-- Bridge phone before AOA (Redmi 9): Xiaomi VID 2717. Matching it makes the
+         system offer xcertplay at plug-in, which grants USB permission without
+         the (missing on this ROM) runtime permission dialog. -->
+    <usb-device vendor-id="10007" />
+    <!-- iPhone (Apple VID 05ac = 1452): wired CarPlay. Product IDs vary by
+         model, so match the vendor; IphoneUsbMatcher refines it in code.
+         Matching grants USB permission at plug-in via USB_DEVICE_ATTACHED. -->
+    <usb-device vendor-id="1452" />
 </resources>
