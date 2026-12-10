@@ -44,6 +44,19 @@ interface AirPlayMediaHandler {
     fun onSessionClosed(session: AirPlaySession) {}
     fun setIapTunnelHandler(handler: ((BlockingDuplexByteStream) -> Boolean)?) {}
     fun onSetupResponseSent(session: AirPlaySession) {}
+
+    /**
+     * Branch-B relay notification: the session or media layer just bound an ephemeral
+     * local listener on [port] that the phone will reach through the Redmi front-end.
+     * Default: ignored (direct transports reach local listeners natively).
+     */
+    fun onEphemeralPort(udp: Boolean, port: Int) {}
+
+    /**
+     * Branch-B relay notification: the phone serves NTP timing on [port]; the head
+     * unit's clock will dial it as if it were a loopback peer at that port.
+     */
+    fun onTimingPeerPort(port: Int) {}
 }
 
 /**
@@ -559,7 +572,11 @@ class AirPlaySession(
 
     private fun openTiming(peerPort: Int): Int {
         val port = ntp.listen()
-        if (peerPort > 0) peerAddress?.let { ntp.start(it, peerPort) }
+        media.onEphemeralPort(udp = true, port = port)
+        if (peerPort > 0) {
+            media.onTimingPeerPort(peerPort)
+            peerAddress?.let { ntp.start(it, peerPort) }
+        }
         return port
     }
 
@@ -572,6 +589,7 @@ class AirPlaySession(
             isDaemon = true
             start()
         }
+        media.onEphemeralPort(udp = true, port = socket.localPort)
         return socket.localPort
     }
 
@@ -589,6 +607,7 @@ class AirPlaySession(
     private fun openEvent(): Int {
         val server = ServerSocket(0, 50, InetAddress.getByName("::"))
         eventServer = server
+        media.onEphemeralPort(udp = false, port = server.localPort)
         spawnEvent("airplay-event-accept") { acceptEvent(server) }
         return server.localPort
     }

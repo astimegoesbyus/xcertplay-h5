@@ -1,7 +1,10 @@
 package com.shilapi.xcertplay.media
 
+import android.content.Context
 import android.media.AudioAttributes
+import android.media.AudioFocusRequest
 import android.media.AudioFormat as AndroidAudioFormat
+import android.media.AudioManager
 import android.media.AudioTrack
 import android.media.MediaCodec
 import android.media.MediaCodecList
@@ -31,6 +34,7 @@ class AndroidMediaSink(
     private val videoHeight: Int = 720,
     private val preferSoftwareHevcDecoder: Boolean = false,
     private val advancedAudioChannelMapping: Boolean = false,
+    private val appContext: Context? = null,
     onScreenStreamActiveChanged: ((Int, Boolean) -> Unit)? = null,
 ) : MediaSink {
     private val defaultSurface = surface
@@ -40,6 +44,10 @@ class AndroidMediaSink(
     private val audioRenderers = ConcurrentHashMap<Int, AudioRenderer>()
     private val microphoneUplinks = ConcurrentHashMap<Int, MicrophoneUplink>()
     private val pendingVideoCodec = ConcurrentHashMap<Int, VideoCodec>()
+
+    init {
+        logVideoDecoderInventoryOnce()
+    }
 
     fun setSurface(type: Int, surface: Surface) {
         surfaces[type] = surface
@@ -116,7 +124,49 @@ class AndroidMediaSink(
         val existing = audioRenderers[type]
         if (existing?.format == format) return existing
         existing?.close()
-        return AudioRenderer(format, advancedAudioChannelMapping).also { audioRenderers[type] = it }
+        return AudioRenderer(
+            format,
+            advancedAudioChannelMapping,
+            appContext?.getSystemService(AudioManager::class.java),
+        ).also { audioRenderers[type] = it }
+    }
+
+    /**
+     * One-time inventory of this ROM's video decoders, so a car log settles which
+     * HEVC/AVC decoders exist (hardware vs software, size/frame-rate ceilings)
+     * instead of guessing from a black screen.
+     */
+    private fun logVideoDecoderInventoryOnce() {
+        if (!decoderInventoryLogged.compareAndSet(false, true)) return
+        try {
+            val wanted = setOf(MediaFormat.MIMETYPE_VIDEO_HEVC, MediaFormat.MIMETYPE_VIDEO_AVC)
+            for (info in MediaCodecList(MediaCodecList.ALL_CODECS).codecInfos) {
+                if (info.isEncoder) continue
+                val types = info.supportedTypes.filter { it in wanted }
+                if (types.isEmpty()) continue
+                val softwareOnly = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    info.isSoftwareOnly.toString()
+                } else {
+                    "unknown(pre-Q)"
+                }
+                for (type in types) {
+                    val video = info.getCapabilitiesForType(type).videoCapabilities
+                    Log.i(
+                        TAG,
+                        "decoder inventory name=${info.name} mime=$type softwareOnly=$softwareOnly " +
+                            "max=${video?.supportedWidths?.upper}x${video?.supportedHeights?.upper} " +
+                            "fps=${video?.supportedFrameRates?.upper}",
+                    )
+                }
+            }
+        } catch (error: Exception) {
+            Log.w(TAG, "decoder inventory failed", error)
+        }
+    }
+
+    private companion object {
+        const val TAG = "xcertplay-usb"
+        val decoderInventoryLogged = java.util.concurrent.atomic.AtomicBoolean(false)
     }
 }
 
@@ -208,9 +258,11 @@ private class VideoDecoder(
         }
         if (codec == VideoCodec.H265) {
             val csd = MediaCodecSupport.hevcCodecSpecificData(codecData)
+            Log.i(TAG, "video HEVC csd-0 bytes=${csd.size} codecData=${codecData.size}")
             if (csd.isNotEmpty()) format.setByteBuffer("csd-0", ByteBuffer.wrap(csd))
         } else {
             val (sps, pps) = MediaCodecSupport.avcParameterSets(codecData)
+            Log.i(TAG, "video AVC sps=${sps.size} pps=${pps.size} codecData=${codecData.size}")
             if (sps.isNotEmpty()) format.setByteBuffer("csd-0", ByteBuffer.wrap(START_CODE + sps))
             if (pps.isNotEmpty()) format.setByteBuffer("csd-1", ByteBuffer.wrap(START_CODE + pps))
         }
@@ -376,6 +428,7 @@ private fun MediaFormat.intOrNull(key: String): Int? =
 private class AudioRenderer(
     val format: AudioFormat,
     private val advancedAudioChannelMapping: Boolean,
+    private val audioManager: AudioManager?,
 ) : Closeable {
     private data class AudioPacket(val rtp: ByteArray, val sample: Int)
 
@@ -397,6 +450,8 @@ private class AudioRenderer(
     private var inputDropped = 0
     private var outputBuffers = 0
     private var firstPcmLogged = false
+    private var writeFailureLogged = false
+    private var focusRequest: AudioFocusRequest? = null
     private val thread = Thread(::run, "carplay-audio").apply { isDaemon = true }
 
     fun start() {
@@ -498,11 +553,52 @@ private class AudioRenderer(
             .setBufferSizeInBytes(bufferBytes)
             .setTransferMode(AudioTrack.MODE_STREAM)
             .build()
+        val built = track
+        if (built != null && built.state != AudioTrack.STATE_INITIALIZED) {
+            Log.e(
+                TAG,
+                "audio track not initialized state=${built.state} type=${format.payloadType} " +
+                    "rate=${format.sampleRate} channels=${format.channels}",
+            )
+        }
+        requestAudioFocus()
         Log.i(
             TAG,
             "audio track prepared type=${format.payloadType} audioType=${format.audioType} " +
                 "codec=${format.codec} " +
-                "rate=${format.sampleRate} channels=${format.channels}",
+                "rate=${format.sampleRate} channels=${format.channels} state=${built?.state}",
+        )
+    }
+
+    private fun requestAudioFocus() {
+        val manager = audioManager ?: run {
+            Log.w(TAG, "audio focus skipped: no AudioManager")
+            return
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+            @Suppress("DEPRECATION")
+            val legacy = manager.requestAudioFocus(
+                null,
+                AudioManager.STREAM_MUSIC,
+                AudioManager.AUDIOFOCUS_GAIN,
+            )
+            Log.i(
+                TAG,
+                "audio focus request(legacy) type=${format.payloadType} " +
+                    "result=${if (legacy == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) "granted" else "denied($legacy)"}",
+            )
+            return
+        }
+        val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+            .setAudioAttributes(audioAttributes())
+            .setWillPauseWhenDucked(false)
+            .build()
+        focusRequest = request
+        val result = manager.requestAudioFocus(request)
+        Log.i(
+            TAG,
+            "audio focus request type=${format.payloadType} audioType=${format.audioType} " +
+                "result=${if (result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) "granted" else "denied($result)"}",
         )
     }
 
@@ -719,14 +815,28 @@ private class AudioRenderer(
                 minOf(length - written, PREBUFFER_WRITE_CHUNK_BYTES)
             }
             val count = track.write(data, offset + written, writeLength, AudioTrack.WRITE_BLOCKING)
-            if (count <= 0) break
+            if (count <= 0) {
+                if (!writeFailureLogged) {
+                    writeFailureLogged = true
+                    Log.e(
+                        TAG,
+                        "audio track write failed rc=$count type=${format.payloadType} " +
+                            "state=${track.state} playState=${track.playState}",
+                    )
+                }
+                break
+            }
             written += count
             if (!playbackStarted) {
                 prebufferBytes += count
                 if (prebufferBytes >= startThresholdBytes) {
                     track.play()
                     playbackStarted = true
-                    Log.i(TAG, "audio playback started type=${format.payloadType}")
+                    Log.i(
+                        TAG,
+                        "audio playback started type=${format.payloadType} " +
+                            "playState=${track.playState} head=${track.playbackHeadPosition}",
+                    )
                 }
             }
         }
@@ -784,6 +894,15 @@ private class AudioRenderer(
             }
             try {
                 track.release()
+            } catch (_: Exception) {
+                // Best effort.
+            }
+        }
+        val request = focusRequest
+        focusRequest = null
+        if (request != null) {
+            try {
+                audioManager?.abandonAudioFocusRequest(request)
             } catch (_: Exception) {
                 // Best effort.
             }

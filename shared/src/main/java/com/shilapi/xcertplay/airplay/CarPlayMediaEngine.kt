@@ -65,6 +65,23 @@ class CarPlayMediaEngine(
         iapTunnelHandler = handler
     }
 
+    /**
+     * Branch-B relay hooks, installed by the controller while a relayed wireless
+     * session is up: every ephemeral listener bound anywhere in the AirPlay stack
+     * is reported so the Redmi front-end can mirror it on the AP address.
+     */
+    @Volatile var relayEphemeralHook: ((udp: Boolean, port: Int) -> Unit)? = null
+
+    @Volatile var relayTimingPeerHook: ((port: Int) -> Unit)? = null
+
+    override fun onEphemeralPort(udp: Boolean, port: Int) {
+        relayEphemeralHook?.invoke(udp, port)
+    }
+
+    override fun onTimingPeerPort(port: Int) {
+        relayTimingPeerHook?.invoke(port)
+    }
+
     override fun onScreen(session: AirPlaySession, type: Int, stream: Map<String, Any?>): Int? {
         val key = outputKey(session, stream) ?: return null
         val streamKey = StreamKey(session, type)
@@ -87,6 +104,7 @@ class CarPlayMediaEngine(
                 }
             },
         )
+        relayEphemeralHook?.invoke(false, port)
         streams.put(streamKey, screen)?.close()
         sink.onScreenStreamActive(type, true)
         return port
@@ -143,6 +161,8 @@ class CarPlayMediaEngine(
                 }
             },
         )
+        relayEphemeralHook?.invoke(true, dataPort)
+        relayEphemeralHook?.invoke(true, controlPort)
         streams[streamKey] = audio
         audioMeta[type] = meta
         return linkedMapOf(
@@ -207,6 +227,7 @@ class CarPlayMediaEngine(
             bridge.close()
             throw error
         }
+        relayEphemeralHook?.invoke(false, port)
         streams[StreamKey(session, STREAM_TYPE_DATA)] = if (handler != null) bridge else tunnel
         return linkedMapOf<String, Any?>("type" to STREAM_TYPE_DATA, "streamID" to 1L, "dataPort" to port)
             .apply {

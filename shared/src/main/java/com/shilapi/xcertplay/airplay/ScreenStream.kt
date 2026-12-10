@@ -30,6 +30,11 @@ class ScreenStream(private val key: ByteArray) : Closeable {
     private val closed = AtomicBoolean(false)
     private val frameCounter = AtomicLong(0)
     private val firstFrameLogged = AtomicBoolean(false)
+    // Frame-rate/throughput stats for telling latency apart from low fps in
+    // field logs (see "video stats" lines). Written only by the reader thread.
+    private var statsFrames = 0
+    private var statsBytes = 0
+    private var statsLastLogMs = System.currentTimeMillis()
     private var server: ServerSocket? = null
     private var socket: Socket? = null
     private var thread: Thread? = null
@@ -98,6 +103,21 @@ class ScreenStream(private val key: ByteArray) : Closeable {
                         "head=${payload.hexPrefix(16)}",
                     )
                 }
+                statsFrames++
+                statsBytes += body.size
+                val now = System.currentTimeMillis()
+                if (now - statsLastLogMs >= STATS_INTERVAL_MS) {
+                    val secs = (now - statsLastLogMs).coerceAtLeast(1) / 1000.0
+                    Log.i(
+                        TAG,
+                        "video stats fps=${"%.1f".format(statsFrames / secs)} " +
+                            "kbps=${(statsBytes * 8 / 1000 / secs).toInt()} " +
+                            "avgFrame=${if (statsFrames > 0) statsBytes / statsFrames else 0}",
+                    )
+                    statsFrames = 0
+                    statsBytes = 0
+                    statsLastLogMs = now
+                }
                 listener.onFrame(ScreenCodec.lengthPrefixedToAnnexB(payload))
             }
             OP_VIDEO_CONFIG -> {
@@ -128,6 +148,7 @@ class ScreenStream(private val key: ByteArray) : Closeable {
         const val OP_VIDEO_FRAME = 0
         const val OP_VIDEO_CONFIG = 1
         const val MAX_BODY = 8 * 1024 * 1024
+        const val STATS_INTERVAL_MS = 5_000L
     }
 }
 
