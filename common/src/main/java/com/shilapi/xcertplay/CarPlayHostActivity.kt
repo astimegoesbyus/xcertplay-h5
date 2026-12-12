@@ -31,6 +31,7 @@ import android.text.TextUtils
 import android.text.TextWatcher
 import android.util.Log
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.Surface
 import android.view.TextureView
@@ -3511,6 +3512,19 @@ class CarPlayHostActivity : ComponentActivity() {
         val now = System.currentTimeMillis()
         appendFileLog(message, now)
         if (debugLogsEnabled && !menuOpen) appendScreenLog(now, message)
+    }
+
+    // Diagnostic only: log every key event that reaches this activity so a
+    // car test can settle which KeyEvents the H5 steering-wheel and console
+    // keys arrive as, before any HID/requestSiri wiring is built on them.
+    // Behavior is unchanged: the event is always passed on to super.
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        appendLog(
+            "[keys] code=${event.keyCode} name=${KeyEvent.keyCodeToString(event.keyCode)}" +
+                " action=${event.action} repeat=${event.repeatCount}" +
+                " source=${event.source} device=${event.device?.name ?: "none"}"
+        )
+        return super.dispatchKeyEvent(event)
     }
 
     // One-time startup dump of every display Android can see. On the H5 this
